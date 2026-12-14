@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Local data, caches, and generated outputs
+data/
+outputs/
+*.mp4
+*.parquet
+*.pt
+*.pth
+*.ckpt
+*.npz
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
