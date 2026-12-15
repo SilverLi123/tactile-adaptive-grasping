@@ -16,6 +16,7 @@ from tactile_grasping.data import (
     compute_action_deltas,
     compute_contact_force,
     extract_hand_trajectory,
+    get_datasets_dir,
     load_episode_records,
     segment_grasp_episodes,
 )
@@ -28,8 +29,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--dataset-dir",
         type=Path,
-        default=Path("/mnt/d/tactile_robotics_data/datasets/xtac-umi-g1-place-egg-into-tray"),
-        help="Path to local TacVerse dataset directory.",
+        default=get_datasets_dir() / "xtac-umi-g1-place-egg-into-tray",
+        help="Path to local TacVerse dataset directory (defaults to <TACTILE_DATASETS_DIR>/xtac-umi-g1-place-egg-into-tray).",
     )
     parser.add_argument(
         "--episode-index",

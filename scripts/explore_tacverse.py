@@ -13,10 +13,12 @@ import numpy as np
 
 from tactile_grasping.data import (
     download_tacverse_sample,
-    find_video_files,
+    get_datasets_dir,
+    get_hf_cache_dir,
     load_dataset_summary,
     load_episode_records,
-    read_video_frames,
+    read_episode_video_frames,
+    resolve_episode_video_slice,
 )
 
 
@@ -32,14 +34,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--data-root",
         type=Path,
-        default=Path("/mnt/d/tactile_robotics_data/datasets"),
-        help="Root directory where datasets are stored.",
+        default=get_datasets_dir(),
+        help="Root directory where datasets are stored (defaults to TACTILE_DATASETS_DIR or <TACTILE_DATA_ROOT>/datasets).",
     )
     parser.add_argument(
         "--hf-cache-dir",
         type=Path,
-        default=Path("/mnt/d/tactile_robotics_data/hf_cache"),
-        help="Hugging Face cache directory.",
+        default=get_hf_cache_dir(),
+        help="Hugging Face cache directory (defaults to TACTILE_HF_CACHE_DIR, HF_HOME, or <TACTILE_DATA_ROOT>/hf_cache).",
     )
     parser.add_argument(
         "--num-episodes",
@@ -177,15 +179,31 @@ def main() -> None:
     tactile_frames: dict[str, np.ndarray] = {}
     print("\n=== Tactile Video Check ===")
     for key in summary.tactile_video_keys:
-        video_files = find_video_files(dataset_dir, key)
-        if not video_files:
-            print(f"  - {key}: not downloaded locally")
+        try:
+            video_slice = resolve_episode_video_slice(
+                dataset_dir=dataset_dir,
+                video_key=key,
+                episode_index=args.episode_index,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"  - {key}: unavailable ({exc})")
             continue
-        frames = read_video_frames(video_files[0], start_frame=0, max_frames=min(episode_len, 300))
+        if not video_slice.video_path.exists():
+            print(f"  - {key}: not downloaded locally ({video_slice.video_path.name})")
+            continue
+        video_slice, frames = read_episode_video_frames(
+            dataset_dir=dataset_dir,
+            video_key=key,
+            episode_index=args.episode_index,
+            start_frame=0,
+            max_frames=min(episode_len, 300),
+        )
         tactile_frames[key] = frames
         diff_energy = np.abs(frames.astype(np.float32) - frames[0:1].astype(np.float32)).mean(axis=(1, 2, 3))
         print(
-            f"  - {key}: file={video_files[0].name}, decoded_shape={frames.shape}, "
+            f"  - {key}: file={video_slice.video_path.name}, "
+            f"from_ts={video_slice.from_timestamp:.2f}s (start_frame={video_slice.start_frame}), "
+            f"decoded_shape={frames.shape}, "
             f"diff_energy[min={diff_energy.min():.2f}, max={diff_energy.max():.2f}]"
         )
 

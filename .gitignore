@@ -12,8 +12,8 @@ __pycache__/
 venv/
 
 # Local data, caches, and generated outputs
-data/
-outputs/
+/data/
+/outputs/
 *.mp4
 *.parquet
 *.pt

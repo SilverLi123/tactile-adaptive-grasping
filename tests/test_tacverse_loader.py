@@ -13,24 +13,37 @@ import pytest
 
 from tactile_grasping.data import (
     find_video_files,
+    get_data_root,
+    get_datasets_dir,
+    get_hf_cache_dir,
     is_tactile_key,
     load_dataset_summary,
     load_episode_records,
+    read_episode_video_frames,
     read_video_frames,
+    resolve_episode_video_slice,
     select_sample_files,
 )
 
 
-def _write_synthetic_mp4(path: Path, num_frames: int = 8, width: int = 32, height: int = 24) -> None:
-    """Create a small valid H.264 MP4 file for deterministic video decoding tests."""
+def _write_synthetic_mp4(
+    path: Path,
+    num_frames: int = 8,
+    width: int = 32,
+    height: int = 24,
+    fps: int = 30,
+    intensities: list[int] | None = None,
+) -> None:
+    """Create a small valid MP4 file for deterministic video decoding tests."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with av.open(str(path), mode="w") as container:
-        stream = container.add_stream("mpeg4", rate=30)
+        stream = container.add_stream("mpeg4", rate=fps)
         stream.cctx.width = width
         stream.cctx.height = height
         stream.cctx.pix_fmt = "yuv420p"
         for i in range(num_frames):
-            img = np.full((height, width, 3), fill_value=min(255, i * 30), dtype=np.uint8)
+            val = intensities[i] if intensities is not None else min(255, i * 30)
+            img = np.full((height, width, 3), fill_value=val, dtype=np.uint8)
             frame = av.VideoFrame.from_ndarray(img, format="rgb24")
             for packet in stream.encode(frame):
                 container.mux(packet)
@@ -185,3 +198,119 @@ def test_find_and_read_video_frames(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="start_frame"):
         read_video_frames(video_path, start_frame=-1)
+
+
+def test_configurable_data_and_cache_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for var in ("TACTILE_DATA_ROOT", "TACTILE_DATASETS_DIR", "TACTILE_HF_CACHE_DIR", "HF_HOME"):
+        monkeypatch.delenv(var, raising=False)
+
+    assert get_data_root() == Path("data")
+    assert get_datasets_dir() == Path("data") / "datasets"
+    assert get_hf_cache_dir() == Path("data") / "hf_cache"
+
+    custom_root = tmp_path / "custom_root"
+    monkeypatch.setenv("TACTILE_DATA_ROOT", str(custom_root))
+    assert get_data_root() == custom_root
+    assert get_datasets_dir() == custom_root / "datasets"
+    assert get_hf_cache_dir() == custom_root / "hf_cache"
+
+    hf_home = tmp_path / "hf_home"
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    assert get_hf_cache_dir() == hf_home
+
+    override_ds = tmp_path / "ds_override"
+    override_hf = tmp_path / "hf_override"
+    monkeypatch.setenv("TACTILE_DATASETS_DIR", str(override_ds))
+    monkeypatch.setenv("TACTILE_HF_CACHE_DIR", str(override_hf))
+    assert get_datasets_dir() == override_ds
+    assert get_hf_cache_dir() == override_hf
+
+
+def test_v3_episode_video_alignment(tmp_path: Path) -> None:
+    video_key = "observation.images.right_tactile_left"
+    fps = 10
+    meta_dir = tmp_path / "meta"
+    ep_meta_dir = meta_dir / "episodes" / "chunk-000"
+    ep_meta_dir.mkdir(parents=True)
+
+    info = {
+        "codebase_version": "v3.0",
+        "fps": fps,
+        "total_episodes": 2,
+        "total_frames": 10,
+        "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
+        "features": {
+            video_key: {"dtype": "video", "shape": [24, 32, 3]},
+        },
+    }
+    (meta_dir / "info.json").write_text(json.dumps(info), encoding="utf-8")
+
+    # Episode 0: frames 0..4 (dark ~20); Episode 1: frames 5..9 (bright ~220)
+    video_path = tmp_path / "videos" / video_key / "chunk-000" / "file-000.mp4"
+    _write_synthetic_mp4(
+        video_path,
+        num_frames=10,
+        width=32,
+        height=24,
+        fps=fps,
+        intensities=[20, 20, 20, 20, 20, 220, 220, 220, 220, 220],
+    )
+
+    ep_meta = pa.table(
+        {
+            "episode_index": [0, 1],
+            "length": [5, 5],
+            f"videos/{video_key}/chunk_index": [0, 0],
+            f"videos/{video_key}/file_index": [0, 0],
+            f"videos/{video_key}/from_timestamp": [0.0, 0.5],
+            f"videos/{video_key}/to_timestamp": [0.5, 1.0],
+        }
+    )
+    pq.write_table(ep_meta, ep_meta_dir / "file-000.parquet")
+
+    slice0, frames0 = read_episode_video_frames(tmp_path, video_key, episode_index=0)
+    assert slice0.video_path == video_path
+    assert slice0.start_frame == 0
+    assert slice0.num_frames == 5
+    assert frames0.shape == (5, 24, 32, 3)
+    assert float(frames0.mean()) < 45.0
+
+    slice1, frames1 = read_episode_video_frames(tmp_path, video_key, episode_index=1)
+    assert slice1.video_path == video_path
+    assert slice1.start_frame == 5
+    assert slice1.num_frames == 5
+    assert frames1.shape == (5, 24, 32, 3)
+    assert float(frames1.mean()) > 195.0
+
+    _, sub_frames1 = read_episode_video_frames(
+        tmp_path, video_key, episode_index=1, start_frame=2, max_frames=2
+    )
+    assert sub_frames1.shape == (2, 24, 32, 3)
+    assert float(sub_frames1.mean()) > 195.0
+
+    with pytest.raises(ValueError, match="Episode 99"):
+        resolve_episode_video_slice(tmp_path, video_key, episode_index=99)
+
+
+def test_v2_episode_video_fallback(tmp_path: Path) -> None:
+    video_key = "observation.images.left_tactile_0"
+    meta_dir = tmp_path / "meta"
+    meta_dir.mkdir(parents=True)
+    info = {
+        "codebase_version": "v2.1",
+        "fps": 30,
+        "total_episodes": 2,
+        "total_frames": 8,
+        "features": {video_key: {"dtype": "video", "shape": [24, 32, 3]}},
+    }
+    (meta_dir / "info.json").write_text(json.dumps(info), encoding="utf-8")
+
+    ep0_path = tmp_path / "videos" / "chunk-000" / video_key / "episode_000000.mp4"
+    ep1_path = tmp_path / "videos" / "chunk-000" / video_key / "episode_000001.mp4"
+    _write_synthetic_mp4(ep0_path, num_frames=4, intensities=[15] * 4)
+    _write_synthetic_mp4(ep1_path, num_frames=4, intensities=[230] * 4)
+
+    slice1, frames1 = read_episode_video_frames(tmp_path, video_key, episode_index=1)
+    assert slice1.video_path == ep1_path
+    assert frames1.shape == (4, 24, 32, 3)
+    assert float(frames1.mean()) > 200.0

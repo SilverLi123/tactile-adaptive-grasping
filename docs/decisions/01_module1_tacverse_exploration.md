@@ -3,9 +3,9 @@
 ## 1. 环境与存储布局决策
 
 - **包管理**：采用 `pyproject.toml` + `uv` 管理 Python 3.12 依赖与 `.venv`，保证依赖可复现。
-- **WSL2 + D 盘分层存储**：
-  - 代码与 `.venv` 保留在 WSL2 Linux 文件系统内，保证 Git、Python 导入与小文件读写性能。
-  - 大体积缓存与数据集统一放在 D 盘 `/mnt/d/tactile_robotics_data/`（包括 `uv_cache/`、`hf_cache/`、`datasets/`），避免占满宿主机系统盘空间。
+- **跨平台可配置存储布局**：
+  - 代码与 `.venv` 保留在仓库目录内，保证 Git、Python 导入与小文件读写性能。
+  - 数据集与缓存默认指向跨平台相对路径 `data/`（受 `.gitignore` 中 `/data/` 屏蔽），并通过环境变量 `TACTILE_DATA_ROOT`、`TACTILE_DATASETS_DIR`、`TACTILE_HF_CACHE_DIR` / `HF_HOME`（或 CLI 参数）灵活配置到外置大容量磁盘（例如 WSL2 下指向 `/mnt/d/tactile_robotics_data/`）。
 
 ## 2. 感知模态设计决策（v1 先纯触觉，架构预留视觉）
 
@@ -21,7 +21,7 @@
 - **同时兼容 LeRobot v2 与 v3 目录结构**：
   - `select_sample_files()` 会自动识别 `episode_xxxxxx.parquet`（v2 单条轨迹单文件）与 `file-xxx.parquet`（v3 多条轨迹分片文件），仅按需拉取 `meta/` 与最小样本，避免下载全量数据。
   - 默认按特征键关键词（`tactile` / `tac` / `xense` / `gelsight`）筛选触觉视频通道。
-- **视频解码**：采用 `PyAV (av)` 逐帧解码为 RGB `uint8` 数组 `(T, H, W, 3)`，便于后续计算相对无接触参考帧的触觉差分特征。
+- **视频解码与多 Episode 对齐**：采用 `PyAV (av)` 解码为 RGB `uint8` 数组 `(T, H, W, 3)`；针对 LeRobot v3 多轨迹拼接分片视频，`resolve_episode_video_slice()` 与 `read_episode_video_frames()` 读取 `meta/episodes/**/*.parquet` 中的 `chunk_index`、`file_index`、`from_timestamp` 与 `to_timestamp`，按时间戳精确定位并解码目标 episode 对应的视频片段。
 
 ## 4. 实测数据结构记录（`TacVerse/xtac-umi-g1-place-egg-into-tray`）
 
