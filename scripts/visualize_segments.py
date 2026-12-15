@@ -18,6 +18,7 @@ from tactile_grasping.data import (
     extract_hand_trajectory,
     get_datasets_dir,
     load_episode_records,
+    load_episode_reference_frames,
     segment_grasp_episodes,
 )
 
@@ -57,6 +58,34 @@ def parse_args() -> argparse.Namespace:
         help="Number of approach frames included before contact onset.",
     )
     parser.add_argument(
+        "--post-contact-frames",
+        type=int,
+        default=0,
+        help="Number of trailing frames included after contact offset.",
+    )
+    parser.add_argument(
+        "--require-bilateral",
+        action="store_true",
+        help="Filter out single-finger contacts lacking sustained bilateral force.",
+    )
+    parser.add_argument(
+        "--bilateral-force-threshold",
+        type=float,
+        default=0.15,
+        help="Per-finger calibrated force threshold for sustained bilateral contact.",
+    )
+    parser.add_argument(
+        "--min-bilateral-frames",
+        type=int,
+        default=10,
+        help="Minimum consecutive bilateral-contact frames when --require-bilateral is enabled.",
+    )
+    parser.add_argument(
+        "--no-type-annotation",
+        action="store_true",
+        help="Disable optional grasp segment type annotations.",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=Path("outputs/module2_segmentation"),
@@ -68,16 +97,22 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     episode = load_episode_records(args.dataset_dir, episode_index=args.episode_index)
+    metadata_refs = load_episode_reference_frames(args.dataset_dir, episode_index=args.episode_index)
     config = SegmentationConfig(
         force_on=args.force_on,
         force_off=args.force_off,
         pre_contact_frames=args.pre_contact_frames,
+        post_contact_frames=args.post_contact_frames,
+        require_bilateral_contact=args.require_bilateral,
+        bilateral_force_threshold=args.bilateral_force_threshold,
+        min_bilateral_frames=args.min_bilateral_frames,
+        annotate_segment_type=not args.no_type_annotation,
     )
 
     fig, axes = plt.subplots(2, 1, figsize=(14, 8), sharex=True)
 
     for ax, side in zip(axes, ("left", "right")):
-        traj = extract_hand_trajectory(episode, side=side)
+        traj = extract_hand_trajectory(episode, side=side, metadata_ref_frames=metadata_refs)
         profile = compute_contact_force(traj, config)
         segments = segment_grasp_episodes(traj, config, force_profile=profile)
         deltas = compute_action_deltas(traj.gripper_pos, horizon=1)
@@ -106,10 +141,14 @@ def main() -> None:
             tc1 = float(traj.timestamps[seg.contact_end - 1])
             t1 = float(traj.timestamps[seg.end_frame - 1])
             print(
-                f"    [{idx}] frames [{seg.start_frame}, {seg.end_frame}) "
-                f"(contact [{seg.contact_start}, {seg.contact_end}), {seg.num_contact_frames} frames) | "
-                f"t={t0:.2f}s..{t1:.2f}s (contact {tc0:.2f}s..{tc1:.2f}s) | "
-                f"peak_F={seg.peak_force:.2f}, min_pos={seg.min_gripper_pos:.3f}"
+                f"    [{idx}] ({seg.segment_type}) frames [{seg.start_frame}, {seg.end_frame}) "
+                f"(contact [{seg.contact_start}, {seg.contact_end}), {seg.num_contact_frames}f, "
+                f"bilat_run={seg.max_bilateral_run}f) | "
+                f"t={t0:.2f}s..{t1:.2f}s | peak_F={seg.peak_force:.2f} "
+                f"(L={seg.peak_left_force:.2f}, R={seg.peak_right_force:.2f}), "
+                f"min_pos={seg.min_gripper_pos:.3f} | "
+                f"ref=(L:{seg.reference_frame_left}/{seg.reference_source_left}, "
+                f"R:{seg.reference_frame_right}/{seg.reference_source_right})"
             )
 
         # Plot gripper pos on left y-axis

@@ -19,6 +19,7 @@ from tactile_grasping.data import (
     is_tactile_key,
     load_dataset_summary,
     load_episode_records,
+    load_episode_reference_frames,
     read_episode_video_frames,
     read_video_frames,
     resolve_episode_video_slice,
@@ -314,3 +315,27 @@ def test_v2_episode_video_fallback(tmp_path: Path) -> None:
     assert slice1.video_path == ep1_path
     assert frames1.shape == (4, 24, 32, 3)
     assert float(frames1.mean()) > 200.0
+    assert load_episode_reference_frames(tmp_path, episode_index=0) == {}
+
+
+def test_load_episode_reference_frames_v3(tmp_path: Path) -> None:
+    ep_meta_dir = tmp_path / "meta" / "episodes" / "chunk-000"
+    ep_meta_dir.mkdir(parents=True)
+    tbl = pa.table(
+        {
+            "episode_index": [0, 1],
+            "tactile/left_tactile_left/reference_frame_index": [0, 2],
+            "tactile/left_tactile_right/reference_frame_index": [0, 3],
+            "tactile/right_tactile_left/reference_frame_index": [1, 0],
+            "tactile/right_tactile_right/reference_frame_index": [1, 0],
+        }
+    )
+    pq.write_table(tbl, ep_meta_dir / "file-000.parquet")
+
+    assert load_episode_reference_frames(tmp_path, episode_index=0) == {
+        "left_tactile_left": 0,
+        "left_tactile_right": 0,
+        "right_tactile_left": 1,
+        "right_tactile_right": 1,
+    }
+    assert load_episode_reference_frames(tmp_path, episode_index=1)["left_tactile_right"] == 3

@@ -292,6 +292,33 @@ def _load_v3_episode_meta_row(dataset_dir: Path, episode_index: int) -> dict[str
     )
 
 
+def load_episode_reference_frames(
+    dataset_dir: str | Path,
+    episode_index: int = 0,
+) -> dict[str, int]:
+    """Load official per-sensor unloaded reference frame indices from LeRobot v3 metadata.
+
+    Returns a mapping ``{sensor_name: reference_frame_index}`` (e.g.
+    ``{"right_tactile_left": 0, ...}``), or an empty dict if unavailable.
+    """
+    if episode_index < 0:
+        raise ValueError("episode_index must be >= 0")
+
+    root = Path(dataset_dir)
+    row = _load_v3_episode_meta_row(root, episode_index)
+    if row is None:
+        return {}
+
+    refs: dict[str, int] = {}
+    prefix = "tactile/"
+    suffix = "/reference_frame_index"
+    for col, val in row.items():
+        if col.startswith(prefix) and col.endswith(suffix) and val is not None:
+            sensor_name = col[len(prefix) : -len(suffix)]
+            refs[sensor_name] = int(val)
+    return refs
+
+
 def resolve_episode_video_slice(
     dataset_dir: str | Path,
     video_key: str,

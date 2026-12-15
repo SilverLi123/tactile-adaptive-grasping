@@ -8,10 +8,13 @@ from typing import Literal
 import numpy as np
 
 HandSide = Literal["left", "right"]
+ReferenceSource = Literal["segment_start", "metadata", "trajectory_min_force"]
+SegmentType = Literal["object_grasp", "lid_pinch", "wide_contact"]
 
 _HAND_SPEC: dict[HandSide, dict[str, object]] = {
     "left": {
         "gripper_idx": 9,
+        "sensor_names": ("left_tactile_left", "left_tactile_right"),
         "force_left_key": "observation.tactile.left_tactile_left.force_resultant",
         "force_right_key": "observation.tactile.left_tactile_right.force_resultant",
         "video_keys": (
@@ -21,6 +24,7 @@ _HAND_SPEC: dict[HandSide, dict[str, object]] = {
     },
     "right": {
         "gripper_idx": 19,
+        "sensor_names": ("right_tactile_left", "right_tactile_right"),
         "force_left_key": "observation.tactile.right_tactile_left.force_resultant",
         "force_right_key": "observation.tactile.right_tactile_right.force_resultant",
         "video_keys": (
@@ -42,6 +46,7 @@ class HandTrajectory:
     force_left: np.ndarray
     force_right: np.ndarray
     tactile_video_keys: tuple[str, str]
+    metadata_ref_frames: tuple[int | None, int | None] = (None, None)
 
     @property
     def num_frames(self) -> int:
@@ -69,9 +74,19 @@ class SegmentationConfig:
     merge_gap_frames: int = 10
     min_contact_frames: int = 15
     pre_contact_frames: int = 15
-    post_contact_frames: int = 5
+    post_contact_frames: int = 0
     baseline_open_fraction: float = 0.15
     open_pos_min: float = 0.70
+    # Optional sustained bilateral-contact filter (max-force detection is always preserved)
+    require_bilateral_contact: bool = False
+    bilateral_force_threshold: float = 0.15
+    min_bilateral_frames: int = 10
+    # Unloaded reference frame validation threshold
+    max_reference_force: float = 0.05
+    # Optional segment type annotation (preserves lid-pinching segments)
+    annotate_segment_type: bool = True
+    lid_pinch_max_pos: float = 0.12
+    wide_contact_min_pos: float = 0.45
 
     def validate(self) -> None:
         if self.force_off < 0.0:
@@ -88,11 +103,19 @@ class SegmentationConfig:
             raise ValueError("pre_contact_frames and post_contact_frames must be >= 0")
         if not (0.0 < self.baseline_open_fraction <= 1.0):
             raise ValueError("baseline_open_fraction must be in (0, 1]")
+        if self.bilateral_force_threshold < 0.0:
+            raise ValueError("bilateral_force_threshold must be >= 0.0")
+        if self.min_bilateral_frames < 1:
+            raise ValueError("min_bilateral_frames must be >= 1")
+        if self.max_reference_force < 0.0:
+            raise ValueError("max_reference_force must be >= 0.0")
+        if self.lid_pinch_max_pos < 0.0 or self.wide_contact_min_pos <= self.lid_pinch_max_pos:
+            raise ValueError("Require 0 <= lid_pinch_max_pos < wide_contact_min_pos")
 
 
 @dataclass(frozen=True)
 class GraspSegment:
-    """Frame boundaries [start_frame, end_frame) and statistics of one grasp segment."""
+    """Frame boundaries [start_frame, end_frame), statistics, and reference metadata."""
 
     side: HandSide
     start_frame: int
@@ -103,6 +126,14 @@ class GraspSegment:
     mean_contact_force: float
     start_gripper_pos: float
     min_gripper_pos: float
+    peak_left_force: float = 0.0
+    peak_right_force: float = 0.0
+    max_bilateral_run: int = 0
+    reference_frame_left: int = 0
+    reference_frame_right: int = 0
+    reference_source_left: ReferenceSource = "segment_start"
+    reference_source_right: ReferenceSource = "segment_start"
+    segment_type: SegmentType | None = None
 
     @property
     def num_frames(self) -> int:
@@ -116,6 +147,7 @@ class GraspSegment:
 def extract_hand_trajectory(
     episode: dict[str, np.ndarray],
     side: HandSide = "right",
+    metadata_ref_frames: dict[str, int] | tuple[int | None, int | None] | None = None,
 ) -> HandTrajectory:
     """Extract a symmetric single-hand trajectory from a bimanual TacVerse episode."""
     if side not in _HAND_SPEC:
@@ -123,6 +155,7 @@ def extract_hand_trajectory(
 
     spec = _HAND_SPEC[side]
     gripper_idx = int(spec["gripper_idx"])  # type: ignore[arg-type]
+    sensor_names = spec["sensor_names"]
     force_left_key = str(spec["force_left_key"])
     force_right_key = str(spec["force_right_key"])
     video_keys = spec["video_keys"]
@@ -153,6 +186,23 @@ def extract_hand_trajectory(
     if not (len(state) == len(action) == len(force_left) == len(force_right) == n):
         raise ValueError("Inconsistent trajectory lengths across state, action, timestamp, and forces.")
 
+    resolved_refs: tuple[int | None, int | None] = (None, None)
+    if isinstance(metadata_ref_frames, dict):
+        left_sensor, right_sensor = sensor_names  # type: ignore[misc]
+        left_ref = metadata_ref_frames.get(str(left_sensor))
+        right_ref = metadata_ref_frames.get(str(right_sensor))
+        resolved_refs = (
+            int(left_ref) if left_ref is not None else None,
+            int(right_ref) if right_ref is not None else None,
+        )
+    elif isinstance(metadata_ref_frames, tuple):
+        if len(metadata_ref_frames) != 2:
+            raise ValueError("metadata_ref_frames tuple must have length 2 (left, right).")
+        resolved_refs = (
+            int(metadata_ref_frames[0]) if metadata_ref_frames[0] is not None else None,
+            int(metadata_ref_frames[1]) if metadata_ref_frames[1] is not None else None,
+        )
+
     return HandTrajectory(
         side=side,
         timestamps=timestamps,
@@ -161,6 +211,7 @@ def extract_hand_trajectory(
         force_left=force_left.copy(),
         force_right=force_right.copy(),
         tactile_video_keys=video_keys,  # type: ignore[arg-type]
+        metadata_ref_frames=resolved_refs,
     )
 
 
@@ -173,6 +224,52 @@ def _moving_average(signal: np.ndarray, window: int) -> np.ndarray:
     padded = np.pad(signal.astype(np.float32), (pad_left, pad_right), mode="edge")
     kernel = np.ones(window, dtype=np.float32) / float(window)
     return np.convolve(padded, kernel, mode="valid").astype(np.float32)
+
+
+def _max_contiguous_true_run(mask: np.ndarray) -> int:
+    """Return the length of the longest contiguous True run in a 1D boolean array."""
+    best = 0
+    current = 0
+    for flag in mask:
+        if flag:
+            current += 1
+            if current > best:
+                best = current
+        else:
+            current = 0
+    return best
+
+
+def _resolve_unloaded_reference(
+    finger_force: np.ndarray,
+    seg_start: int,
+    metadata_ref: int | None,
+    max_reference_force: float,
+) -> tuple[int, ReferenceSource]:
+    """Validate seg_start as unloaded; fall back to metadata ref or trajectory minimum."""
+    if float(finger_force[seg_start]) <= max_reference_force:
+        return seg_start, "segment_start"
+
+    if (
+        metadata_ref is not None
+        and 0 <= metadata_ref < len(finger_force)
+        and float(finger_force[metadata_ref]) <= max_reference_force
+    ):
+        return int(metadata_ref), "metadata"
+
+    best_idx = int(np.argmin(finger_force))
+    return best_idx, "trajectory_min_force"
+
+
+def _classify_segment_type(min_gripper_pos: float, cfg: SegmentationConfig) -> SegmentType | None:
+    """Optionally classify a grasp segment by minimum aperture without discarding pinches."""
+    if not cfg.annotate_segment_type:
+        return None
+    if min_gripper_pos <= cfg.lid_pinch_max_pos:
+        return "lid_pinch"
+    if min_gripper_pos >= cfg.wide_contact_min_pos:
+        return "wide_contact"
+    return "object_grasp"
 
 
 def compute_contact_force(
@@ -221,6 +318,7 @@ def segment_grasp_episodes(
     traj: HandTrajectory,
     config: SegmentationConfig | None = None,
     force_profile: ContactForceProfile | None = None,
+    metadata_ref_frames: tuple[int | None, int | None] | None = None,
 ) -> list[GraspSegment]:
     """Detect contact-based grasp segments with hysteresis thresholding and context padding."""
     cfg = config or SegmentationConfig()
@@ -230,7 +328,7 @@ def segment_grasp_episodes(
     force = profile.combined_force
     n = len(force)
 
-    # 1. Hysteresis state machine to detect raw [start, end) contact intervals
+    # 1. Hysteresis state machine on max-finger force to detect raw [start, end) intervals
     raw_intervals: list[tuple[int, int]] = []
     in_contact = False
     start_idx = 0
@@ -256,19 +354,47 @@ def segment_grasp_episodes(
         else:
             merged.append((c_start, c_end))
 
-    # 3. Filter out brief accidental touches
-    kept = [(s, e) for s, e in merged if (e - s) >= cfg.min_contact_frames]
+    # 3. Filter out brief accidental touches and optional single-finger contacts
+    kept: list[tuple[int, int, int]] = []
+    for c_start, c_end in merged:
+        if (c_end - c_start) < cfg.min_contact_frames:
+            continue
+        bilateral_mask = (
+            (profile.left_finger_force[c_start:c_end] >= cfg.bilateral_force_threshold)
+            & (profile.right_finger_force[c_start:c_end] >= cfg.bilateral_force_threshold)
+        )
+        max_bilateral_run = _max_contiguous_true_run(bilateral_mask)
+        if cfg.require_bilateral_contact and max_bilateral_run < cfg.min_bilateral_frames:
+            continue
+        kept.append((c_start, c_end, max_bilateral_run))
+
     if not kept:
         return []
 
-    # 4. Expand each contact interval with pre-contact approach and post-contact tail
+    # 4. Expand each contact interval without overlap and validate unloaded reference frames
+    meta_left, meta_right = (
+        metadata_ref_frames if metadata_ref_frames is not None else traj.metadata_ref_frames
+    )
     segments: list[GraspSegment] = []
-    prev_contact_end = 0
-    for c_start, c_end in kept:
-        seg_start = max(prev_contact_end, c_start - cfg.pre_contact_frames)
-        seg_end = min(n, c_end + cfg.post_contact_frames)
+    prev_end_frame = 0
+    for idx, (c_start, c_end, max_bilateral_run) in enumerate(kept):
+        next_contact_start = kept[idx + 1][0] if idx + 1 < len(kept) else n
+        seg_start = max(prev_end_frame, c_start - cfg.pre_contact_frames)
+        seg_start = min(seg_start, c_start)
+        seg_end = min(n, next_contact_start, c_end + cfg.post_contact_frames)
+
         contact_slice = force[c_start:c_end]
+        left_slice = profile.left_finger_force[c_start:c_end]
+        right_slice = profile.right_finger_force[c_start:c_end]
         seg_gripper = traj.gripper_pos[seg_start:seg_end]
+        min_pos = float(np.min(seg_gripper))
+
+        ref_left, src_left = _resolve_unloaded_reference(
+            profile.left_finger_force, seg_start, meta_left, cfg.max_reference_force
+        )
+        ref_right, src_right = _resolve_unloaded_reference(
+            profile.right_finger_force, seg_start, meta_right, cfg.max_reference_force
+        )
 
         segments.append(
             GraspSegment(
@@ -280,10 +406,18 @@ def segment_grasp_episodes(
                 peak_force=float(np.max(contact_slice)),
                 mean_contact_force=float(np.mean(contact_slice)),
                 start_gripper_pos=float(traj.gripper_pos[seg_start]),
-                min_gripper_pos=float(np.min(seg_gripper)),
+                min_gripper_pos=min_pos,
+                peak_left_force=float(np.max(left_slice)),
+                peak_right_force=float(np.max(right_slice)),
+                max_bilateral_run=max_bilateral_run,
+                reference_frame_left=ref_left,
+                reference_frame_right=ref_right,
+                reference_source_left=src_left,
+                reference_source_right=src_right,
+                segment_type=_classify_segment_type(min_pos, cfg),
             )
         )
-        prev_contact_end = c_end
+        prev_end_frame = seg_end
 
     return segments
 
