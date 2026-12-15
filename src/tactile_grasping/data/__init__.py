@@ -1,5 +1,18 @@
-"""Dataset loading, inspection, and grasp segmentation utilities."""
+"""Dataset loading, inspection, grasp segmentation, and PyTorch dataset utilities."""
 
+from tactile_grasping.data.grasp_dataset import (
+    ActionStats,
+    DatasetBuildConfig,
+    DatasetSplit,
+    ProcessedDatasetSummary,
+    SplitName,
+    TactileGraspDataset,
+    assign_episode_splits,
+    build_processed_dataset,
+    compute_action_stats,
+    compute_sample_weights,
+    list_local_episodes,
+)
 from tactile_grasping.data.grasp_segmentation import (
     ContactForceProfile,
     GraspSegment,
@@ -33,17 +46,27 @@ from tactile_grasping.data.tacverse_loader import (
 )
 
 __all__ = [
+    "ActionStats",
     "ContactForceProfile",
+    "DatasetBuildConfig",
+    "DatasetSplit",
     "DatasetSummary",
     "EpisodeVideoSlice",
     "GraspSegment",
     "HandSide",
     "HandTrajectory",
+    "ProcessedDatasetSummary",
     "ReferenceSource",
     "SegmentType",
     "SegmentationConfig",
+    "SplitName",
+    "TactileGraspDataset",
+    "assign_episode_splits",
+    "build_processed_dataset",
     "compute_action_deltas",
+    "compute_action_stats",
     "compute_contact_force",
+    "compute_sample_weights",
     "download_tacverse_sample",
     "extract_hand_trajectory",
     "find_parquet_files",
@@ -52,6 +75,7 @@ __all__ = [
     "get_datasets_dir",
     "get_hf_cache_dir",
     "is_tactile_key",
+    "list_local_episodes",
     "load_dataset_summary",
     "load_episode_records",
     "load_episode_reference_frames",
