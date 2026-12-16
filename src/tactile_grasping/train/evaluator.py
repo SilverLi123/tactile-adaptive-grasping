@@ -208,6 +208,7 @@ def compare_checkpoints(
 
     assert shared_history is not None and shared_horizon is not None
 
+    needs_tactile = any(p.config.arch != "no_tactile" for _, _, p in loaded_models)
     dataset = TactileGraspDataset(
         processed_dir=proc_path,
         split=split,
@@ -219,6 +220,8 @@ def compare_checkpoints(
         min_bilateral_run=min_bilateral_run,
         cache_in_memory=cache_in_memory,
         show_progress=show_progress,
+        load_tactile=needs_tactile,
+        return_raw_uint8=needs_tactile,
     )
     if len(dataset) == 0:
         raise ValueError(

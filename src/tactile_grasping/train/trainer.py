@@ -40,6 +40,7 @@ class TrainConfig:
     num_workers: int = 0
     seed: int = 42
     device: str = "auto"
+    use_amp: bool = True
 
     def validate(self) -> None:
         if self.epochs < 1:
@@ -109,6 +110,34 @@ def _build_loss_fn(loss_type: LossType) -> nn.Module:
     return nn.MSELoss()
 
 
+def prepare_tactile_batch(
+    batch: dict[str, torch.Tensor],
+    device: torch.device,
+    use_diff: bool = True,
+) -> torch.Tensor:
+    """Prepare a (B, H, 6, h, w) float32 tactile tensor on the target device.
+
+    Supports both pre-normalized ``batch["tactile"]`` and raw uint8 tensors
+    (``tactile_left``, ``tactile_right``, ``ref_left``, ``ref_right``) for fast
+    GPU-side difference calculation and channel permutation.
+    """
+    if "tactile" in batch:
+        return batch["tactile"].to(device, non_blocking=True)
+
+    left = batch["tactile_left"].to(device, non_blocking=True).float()
+    right = batch["tactile_right"].to(device, non_blocking=True).float()
+    if use_diff:
+        ref_l = batch["ref_left"].to(device, non_blocking=True).float().unsqueeze(1)
+        ref_r = batch["ref_right"].to(device, non_blocking=True).float().unsqueeze(1)
+        left = (left - ref_l) / 255.0
+        right = (right - ref_r) / 255.0
+    else:
+        left = left / 255.0
+        right = right / 255.0
+
+    return torch.cat([left, right], dim=-1).permute(0, 1, 4, 2, 3).contiguous()
+
+
 def compute_metrics_from_arrays(
     preds: np.ndarray,
     targets: np.ndarray,
@@ -176,6 +205,7 @@ def evaluate_policy(
     return_predictions: bool = False,
     show_progress: bool = False,
     progress_desc: str = "Evaluating",
+    use_amp: bool = True,
 ) -> EvalMetrics | tuple[EvalMetrics, np.ndarray, np.ndarray]:
     """Run deterministic evaluation of a policy on a TactileGraspDataset."""
     if len(dataset) == 0:
@@ -184,7 +214,13 @@ def evaluate_policy(
     was_training = policy.training
     policy.eval()
     loss_fn = _build_loss_fn(loss_type)
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=(device.type == "cuda"),
+    )
 
     total_loss = 0.0
     total_count = 0
@@ -192,6 +228,7 @@ def evaluate_policy(
     target_chunks: list[np.ndarray] = []
 
     use_tactile = policy.config.arch != "no_tactile"
+    amp_enabled = use_amp and device.type == "cuda"
 
     eval_iter = (
         tqdm(loader, desc=progress_desc, unit="batch", leave=False, dynamic_ncols=True)
@@ -199,19 +236,24 @@ def evaluate_policy(
         else loader
     )
     for batch in eval_iter:
-        tactile = batch["tactile"].to(device) if use_tactile else None
-        gripper_pos = batch["gripper_pos"].to(device)
-        target_delta = batch["target_delta"].to(device)
+        tactile = (
+            prepare_tactile_batch(batch, device, use_diff=dataset.use_diff)
+            if use_tactile
+            else None
+        )
+        gripper_pos = batch["gripper_pos"].to(device, non_blocking=True)
+        target_delta = batch["target_delta"].to(device, non_blocking=True)
 
-        pred_norm = policy(tactile, gripper_pos)
-        target_norm = policy.normalize_action(target_delta)
-        loss = loss_fn(pred_norm, target_norm)
+        with torch.amp.autocast("cuda", enabled=amp_enabled):
+            pred_norm = policy(tactile, gripper_pos)
+            target_norm = policy.normalize_action(target_delta)
+            loss = loss_fn(pred_norm, target_norm)
 
         bs = len(target_delta)
         total_loss += float(loss.item()) * bs
         total_count += bs
 
-        pred_phys = policy.denormalize_action(pred_norm)
+        pred_phys = policy.denormalize_action(pred_norm.float())
         pred_chunks.append(pred_phys.cpu().numpy())
         target_chunks.append(target_delta.cpu().numpy())
 
@@ -341,11 +383,13 @@ def train_policy(
     best_ckpt_path = out_path / "best.pt"
     history: list[dict[str, float]] = []
     use_tactile = policy_config.arch != "no_tactile"
+    amp_enabled = train_config.use_amp and device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
     if verbose:
         print(
-            f"Training arch={policy_config.arch} ({policy.count_parameters():,} params) on {device} | "
-            f"train={len(train_dataset)}, val={len(val_dataset)}"
+            f"Training arch={policy_config.arch} ({policy.count_parameters():,} params) on {device} "
+            f"(amp={amp_enabled}) | train={len(train_dataset)}, val={len(val_dataset)}"
         )
         print(
             f"Zero baseline (val): mae_step1={zero_metrics.mae_step1:.5f}, "
@@ -370,20 +414,28 @@ def train_policy(
             else train_loader
         )
         for batch in train_iter:
-            tactile = batch["tactile"].to(device, non_blocking=True) if use_tactile else None
+            tactile = (
+                prepare_tactile_batch(batch, device, use_diff=train_dataset.use_diff)
+                if use_tactile
+                else None
+            )
             gripper_pos = batch["gripper_pos"].to(device, non_blocking=True)
             target_delta = batch["target_delta"].to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
-            pred_norm = policy(tactile, gripper_pos)
-            target_norm = policy.normalize_action(target_delta)
-            loss = loss_fn(pred_norm, target_norm)
-            loss.backward()
+            with torch.amp.autocast("cuda", enabled=amp_enabled):
+                pred_norm = policy(tactile, gripper_pos)
+                target_norm = policy.normalize_action(target_delta)
+                loss = loss_fn(pred_norm, target_norm)
+
+            scaler.scale(loss).backward()
 
             if train_config.grad_clip_norm > 0.0:
+                scaler.unscale_(optimizer)
                 nn.utils.clip_grad_norm_(policy.parameters(), max_norm=train_config.grad_clip_norm)
 
-            optimizer.step()
+            scaler.step(optimizer)
+            scaler.update()
 
             bs = len(target_delta)
             running_loss += float(loss.item()) * bs
@@ -405,6 +457,7 @@ def train_policy(
             return_predictions=False,
             show_progress=verbose,
             progress_desc=f"Epoch {epoch:02d}/{train_config.epochs:02d} [val]  ",
+            use_amp=train_config.use_amp,
         )
         assert isinstance(val_metrics, EvalMetrics)
 

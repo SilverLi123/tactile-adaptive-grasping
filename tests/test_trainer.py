@@ -9,6 +9,8 @@ import numpy as np
 import pytest
 import torch
 
+from torch.utils.data import DataLoader
+
 from tactile_grasping.data import TactileGraspDataset
 from tactile_grasping.models import PolicyConfig
 from tactile_grasping.train import (
@@ -17,6 +19,7 @@ from tactile_grasping.train import (
     evaluate_policy,
     evaluate_zero_baseline,
     load_checkpoint,
+    prepare_tactile_batch,
     train_policy,
 )
 
@@ -170,3 +173,56 @@ def test_train_config_validation() -> None:
         TrainConfig(epochs=0).validate()
     with pytest.raises(ValueError, match="loss_type"):
         TrainConfig(loss_type="l1").validate()  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("use_diff", [True, False])
+def test_raw_uint8_batch_preprocessing_matches_cpu_path(tmp_path: Path, use_diff: bool) -> None:
+    proc_dir = _create_tiny_processed_dataset(tmp_path / "processed")
+    cpu_ds = TactileGraspDataset(
+        proc_dir, split="val", history_len=4, horizon=4, use_diff=use_diff, return_raw_uint8=False
+    )
+    raw_ds = TactileGraspDataset(
+        proc_dir, split="val", history_len=4, horizon=4, use_diff=use_diff, return_raw_uint8=True
+    )
+
+    cpu_batch = next(iter(DataLoader(cpu_ds, batch_size=6, shuffle=False)))
+    raw_batch = next(iter(DataLoader(raw_ds, batch_size=6, shuffle=False)))
+
+    assert raw_batch["tactile_left"].dtype == torch.uint8
+    prepared = prepare_tactile_batch(raw_batch, device=torch.device("cpu"), use_diff=use_diff)
+    assert prepared.shape == cpu_batch["tactile"].shape
+    assert prepared.dtype == torch.float32
+    assert torch.allclose(prepared, cpu_batch["tactile"], atol=1e-6)
+
+
+def test_load_tactile_false_and_raw_uint8_training(tmp_path: Path) -> None:
+    proc_dir = _create_tiny_processed_dataset(tmp_path / "processed")
+
+    # 1) no_tactile with load_tactile=False skips all image keys
+    tr_no_tac = TactileGraspDataset(proc_dir, split="train", load_tactile=False, cache_in_memory=True)
+    va_no_tac = TactileGraspDataset(proc_dir, split="val", load_tactile=False, cache_in_memory=True)
+    assert "tactile" not in tr_no_tac[0]
+    assert "tactile_left" not in tr_no_tac[0]
+
+    res1 = train_policy(
+        tr_no_tac,
+        va_no_tac,
+        PolicyConfig(arch="no_tactile", history_len=4, horizon=4, hidden_dim=16),
+        TrainConfig(epochs=2, batch_size=8, device="cpu", seed=3),
+        tmp_path / "run_no_tac_fast",
+        verbose=False,
+    )
+    assert res1.best_checkpoint.exists()
+
+    # 2) cnn_gru with return_raw_uint8=True trains cleanly end to end
+    tr_raw = TactileGraspDataset(proc_dir, split="train", return_raw_uint8=True, cache_in_memory=True)
+    va_raw = TactileGraspDataset(proc_dir, split="val", return_raw_uint8=True, cache_in_memory=True)
+    res2 = train_policy(
+        tr_raw,
+        va_raw,
+        PolicyConfig(arch="cnn_gru", history_len=4, horizon=4, hidden_dim=16, tactile_embed_dim=16, gru_hidden_dim=16),
+        TrainConfig(epochs=2, batch_size=8, device="cpu", seed=3),
+        tmp_path / "run_gru_fast",
+        verbose=False,
+    )
+    assert res2.best_checkpoint.exists()

@@ -367,6 +367,8 @@ class TactileGraspDataset(Dataset[dict[str, torch.Tensor]]):
         cache_in_memory: bool = False,
         lru_cache_size: int = 8,
         show_progress: bool = False,
+        load_tactile: bool = True,
+        return_raw_uint8: bool = False,
     ) -> None:
         if split not in ("train", "val", "all"):
             raise ValueError("split must be 'train', 'val', or 'all'")
@@ -394,6 +396,8 @@ class TactileGraspDataset(Dataset[dict[str, torch.Tensor]]):
         self.trim_end_frames = trim_end_frames
         self.cache_in_memory = cache_in_memory
         self.lru_cache_size = lru_cache_size
+        self.load_tactile = load_tactile
+        self.return_raw_uint8 = return_raw_uint8 and load_tactile
 
         allowed_set = set(allowed_segment_types) if allowed_segment_types is not None else None
 
@@ -434,8 +438,15 @@ class TactileGraspDataset(Dataset[dict[str, torch.Tensor]]):
 
     def _read_segment_npz(self, seg_idx: int) -> dict[str, np.ndarray]:
         npz_path = self.processed_dir / self.segments[seg_idx]["file"]
+        keys_needed = (
+            None
+            if self.load_tactile
+            else ("gripper_pos", "force_left", "force_right", "timestamps")
+        )
         with np.load(npz_path) as data:
-            return {k: data[k] for k in data.files}
+            if keys_needed is None:
+                return {k: data[k] for k in data.files}
+            return {k: data[k] for k in keys_needed if k in data.files}
 
     def _get_segment_arrays(self, seg_idx: int) -> dict[str, np.ndarray]:
         if self.cache_in_memory:
@@ -461,6 +472,32 @@ class TactileGraspDataset(Dataset[dict[str, torch.Tensor]]):
 
         hist_indices = [max(0, t - self.history_len + 1 + i) for i in range(self.history_len)]
 
+        gripper_pos = arrs["gripper_pos"][hist_indices, None].astype(np.float32)
+        force = np.concatenate(
+            [arrs["force_left"][hist_indices], arrs["force_right"][hist_indices]],
+            axis=-1,
+        ).astype(np.float32)
+
+        curr_w = arrs["gripper_pos"][t]
+        future_w = arrs["gripper_pos"][t + 1 : t + 1 + self.horizon]
+        target_delta = (future_w - curr_w).astype(np.float32)
+
+        item: dict[str, torch.Tensor] = {
+            "gripper_pos": torch.from_numpy(np.ascontiguousarray(gripper_pos)),
+            "force": torch.from_numpy(np.ascontiguousarray(force)),
+            "target_delta": torch.from_numpy(np.ascontiguousarray(target_delta)),
+        }
+
+        if not self.load_tactile:
+            return item
+
+        if self.return_raw_uint8:
+            item["tactile_left"] = torch.from_numpy(arrs["tactile_left"][hist_indices])
+            item["tactile_right"] = torch.from_numpy(arrs["tactile_right"][hist_indices])
+            item["ref_left"] = torch.from_numpy(arrs["ref_left"])
+            item["ref_right"] = torch.from_numpy(arrs["ref_right"])
+            return item
+
         left_imgs = arrs["tactile_left"][hist_indices].astype(np.float32)
         right_imgs = arrs["tactile_right"][hist_indices].astype(np.float32)
         if self.use_diff:
@@ -473,23 +510,8 @@ class TactileGraspDataset(Dataset[dict[str, torch.Tensor]]):
         # Concatenate left+right RGB along channels and convert (H, h, w, 6) -> (H, 6, h, w)
         tactile = np.concatenate([left_imgs, right_imgs], axis=-1)
         tactile = np.transpose(tactile, (0, 3, 1, 2)).astype(np.float32, copy=False)
-
-        gripper_pos = arrs["gripper_pos"][hist_indices, None].astype(np.float32)
-        force = np.concatenate(
-            [arrs["force_left"][hist_indices], arrs["force_right"][hist_indices]],
-            axis=-1,
-        ).astype(np.float32)
-
-        curr_w = arrs["gripper_pos"][t]
-        future_w = arrs["gripper_pos"][t + 1 : t + 1 + self.horizon]
-        target_delta = (future_w - curr_w).astype(np.float32)
-
-        return {
-            "tactile": torch.from_numpy(np.ascontiguousarray(tactile)),
-            "gripper_pos": torch.from_numpy(np.ascontiguousarray(gripper_pos)),
-            "force": torch.from_numpy(np.ascontiguousarray(force)),
-            "target_delta": torch.from_numpy(np.ascontiguousarray(target_delta)),
-        }
+        item["tactile"] = torch.from_numpy(np.ascontiguousarray(tactile))
+        return item
 
     def get_all_target_deltas(self) -> np.ndarray:
         """Compute all sample target_delta arrays (N, horizon) without loading image tensors."""

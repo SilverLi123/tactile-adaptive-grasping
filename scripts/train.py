@@ -87,6 +87,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--num-workers", type=int, default=0, help="PyTorch DataLoader worker count.")
     parser.add_argument("--device", default="auto", help="Compute device: 'auto', 'cuda', or 'cpu'.")
+    parser.add_argument("--no-amp", action="store_true", help="Disable CUDA automatic mixed precision (FP16).")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     return parser.parse_args()
 
@@ -173,6 +174,7 @@ def main() -> None:
     output_dir = args.output_dir or (Path("outputs") / "runs" / args.arch)
     allowed_types = ("object_grasp",) if args.object_only else None
 
+    needs_tactile = args.arch != "no_tactile"
     train_ds = TactileGraspDataset(
         processed_dir=processed_dir,
         split="train",
@@ -184,6 +186,8 @@ def main() -> None:
         min_bilateral_run=args.min_bilateral_run,
         cache_in_memory=args.cache_in_memory,
         show_progress=True,
+        load_tactile=needs_tactile,
+        return_raw_uint8=needs_tactile,
     )
     val_ds = TactileGraspDataset(
         processed_dir=processed_dir,
@@ -196,6 +200,8 @@ def main() -> None:
         min_bilateral_run=args.min_bilateral_run,
         cache_in_memory=args.cache_in_memory,
         show_progress=True,
+        load_tactile=needs_tactile,
+        return_raw_uint8=needs_tactile,
     )
 
     policy_cfg = PolicyConfig(
@@ -215,6 +221,7 @@ def main() -> None:
         num_workers=args.num_workers,
         seed=args.seed,
         device=args.device,
+        use_amp=not args.no_amp,
     )
 
     result = train_policy(
@@ -238,6 +245,7 @@ def main() -> None:
         active_threshold=train_cfg.active_threshold,
         num_workers=args.num_workers,
         return_predictions=True,
+        use_amp=train_cfg.use_amp,
     )
     assert isinstance(eval_out, tuple)
     best_metrics, preds, targets = eval_out
