@@ -2,6 +2,7 @@
 
 from tactile_grasping.train.evaluator import (
     ComparisonReport,
+    ContactOnsetMetrics,
     ModelEvalReport,
     SegmentTrace,
     compare_checkpoints,
@@ -27,6 +28,7 @@ from tactile_grasping.train.trainer import (
 
 __all__ = [
     "ComparisonReport",
+    "ContactOnsetMetrics",
     "EvalMetrics",
     "LossType",
     "ModelEvalReport",

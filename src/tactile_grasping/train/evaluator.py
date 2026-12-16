@@ -25,14 +25,30 @@ from tactile_grasping.train.trainer import (
 
 
 @dataclass(frozen=True)
+class ContactOnsetMetrics:
+    """Metrics focused on the critical contact-onset braking window (contact_start ± R)."""
+
+    window_radius: int
+    contact_mae_step1: float
+    contact_mae: float
+    post_contact_overclose: float
+    post_contact_overclose_rate: float
+    contact_sign_acc: float
+    num_contact_samples: int
+    num_post_contact_samples: int
+
+
+@dataclass(frozen=True)
 class ModelEvalReport:
-    """Overall and per-task evaluation metrics for one model (or baseline)."""
+    """Overall, contact-onset, and per-task evaluation metrics for one model (or baseline)."""
 
     name: str
     arch: str
     checkpoint_path: str | None
     overall: EvalMetrics
     by_task: dict[str, EvalMetrics]
+    contact_onset: ContactOnsetMetrics
+    contact_onset_by_task: dict[str, ContactOnsetMetrics]
 
 
 @dataclass(frozen=True)
@@ -121,6 +137,96 @@ def _compute_by_task_metrics(
     return by_task
 
 
+def _compute_contact_onset_metrics(
+    spans: list[tuple[dict[str, Any], int, int]],
+    preds: np.ndarray,
+    targets: np.ndarray,
+    window_radius: int = 10,
+    active_threshold: float = 0.001,
+) -> ContactOnsetMetrics:
+    """Compute braking-window MAE and post-contact over-closing error around contact_start."""
+    if window_radius < 0:
+        raise ValueError("window_radius must be >= 0")
+
+    contact_chunks: list[np.ndarray] = []
+    post_chunks: list[np.ndarray] = []
+
+    for meta, start, end in spans:
+        usable_len = end - start
+        local_contact = int(meta.get("contact_start", meta.get("start_frame", 0))) - int(
+            meta.get("start_frame", 0)
+        )
+        c_lo = max(0, local_contact - window_radius)
+        c_hi = min(usable_len, local_contact + window_radius + 1)
+        if c_hi > c_lo:
+            contact_chunks.append(np.arange(start + c_lo, start + c_hi, dtype=np.int64))
+
+        p_lo = max(0, local_contact)
+        p_hi = min(usable_len, local_contact + window_radius + 1)
+        if p_hi > p_lo:
+            post_chunks.append(np.arange(start + p_lo, start + p_hi, dtype=np.int64))
+
+    if contact_chunks:
+        c_idx = np.concatenate(contact_chunks, axis=0)
+        c_err = np.abs(preds[c_idx] - targets[c_idx])
+        contact_mae_step1 = float(np.mean(c_err[:, 0]))
+        contact_mae = float(np.mean(c_err))
+
+        cum_t = targets[c_idx, -1]
+        cum_p = preds[c_idx, -1]
+        nz = np.abs(cum_t) >= active_threshold
+        contact_sign_acc = float(np.mean(np.sign(cum_p[nz]) == np.sign(cum_t[nz]))) if np.any(nz) else 0.0
+        n_contact = int(len(c_idx))
+    else:
+        contact_mae_step1 = 0.0
+        contact_mae = 0.0
+        contact_sign_acc = 0.0
+        n_contact = 0
+
+    if post_chunks:
+        p_idx = np.concatenate(post_chunks, axis=0)
+        # Closing is negative delta_w; pred < target means squeezing harder than human (over-closing)
+        overclose = np.maximum(0.0, targets[p_idx] - preds[p_idx])
+        post_overclose = float(np.mean(overclose))
+        post_overclose_rate = float(np.mean((targets[p_idx, -1] - preds[p_idx, -1]) > active_threshold))
+        n_post = int(len(p_idx))
+    else:
+        post_overclose = 0.0
+        post_overclose_rate = 0.0
+        n_post = 0
+
+    return ContactOnsetMetrics(
+        window_radius=window_radius,
+        contact_mae_step1=contact_mae_step1,
+        contact_mae=contact_mae,
+        post_contact_overclose=post_overclose,
+        post_contact_overclose_rate=post_overclose_rate,
+        contact_sign_acc=contact_sign_acc,
+        num_contact_samples=n_contact,
+        num_post_contact_samples=n_post,
+    )
+
+
+def _compute_contact_onset_by_task(
+    spans: list[tuple[dict[str, Any], int, int]],
+    preds: np.ndarray,
+    targets: np.ndarray,
+    window_radius: int = 10,
+    active_threshold: float = 0.001,
+) -> dict[str, ContactOnsetMetrics]:
+    """Compute ContactOnsetMetrics separately for each task_name."""
+    spans_by_task: dict[str, list[tuple[dict[str, Any], int, int]]] = {}
+    for sp in spans:
+        task_name = str(sp[0]["task_name"])
+        spans_by_task.setdefault(task_name, []).append(sp)
+    return {
+        task_name: _compute_contact_onset_metrics(
+            task_spans, preds, targets, window_radius=window_radius, active_threshold=active_threshold
+        )
+        for task_name, task_spans in sorted(spans_by_task.items())
+    }
+
+
 def evaluate_by_task(
     policy: TactileGraspPolicy,
     dataset: TactileGraspDataset,
@@ -173,6 +279,7 @@ def compare_checkpoints(
     batch_size: int = 64,
     loss_type: LossType = "smooth_l1",
     active_threshold: float = 0.001,
+    contact_window_radius: int = 10,
     cache_in_memory: bool = False,
     num_workers: int = 0,
     device: str = "auto",
@@ -249,6 +356,21 @@ def compare_checkpoints(
         active_threshold=active_threshold,
     )
 
+    zero_contact = _compute_contact_onset_metrics(
+        spans,
+        zeros,
+        targets_all,
+        window_radius=contact_window_radius,
+        active_threshold=active_threshold,
+    )
+    zero_contact_by_task = _compute_contact_onset_by_task(
+        spans,
+        zeros,
+        targets_all,
+        window_radius=contact_window_radius,
+        active_threshold=active_threshold,
+    )
+
     reports: list[ModelEvalReport] = [
         ModelEvalReport(
             name="zero_baseline",
@@ -256,6 +378,8 @@ def compare_checkpoints(
             checkpoint_path=None,
             overall=zero_overall,
             by_task=zero_by_task,
+            contact_onset=zero_contact,
+            contact_onset_by_task=zero_contact_by_task,
         )
     ]
 
@@ -271,6 +395,20 @@ def compare_checkpoints(
             num_workers=num_workers,
             show_progress=show_progress,
         )
+        contact_onset = _compute_contact_onset_metrics(
+            spans,
+            preds,
+            targets_all,
+            window_radius=contact_window_radius,
+            active_threshold=active_threshold,
+        )
+        contact_onset_by_task = _compute_contact_onset_by_task(
+            spans,
+            preds,
+            targets_all,
+            window_radius=contact_window_radius,
+            active_threshold=active_threshold,
+        )
         reports.append(
             ModelEvalReport(
                 name=name,
@@ -278,6 +416,8 @@ def compare_checkpoints(
                 checkpoint_path=str(path),
                 overall=overall,
                 by_task=by_task,
+                contact_onset=contact_onset,
+                contact_onset_by_task=contact_onset_by_task,
             )
         )
         preds_by_model[name] = preds
@@ -320,11 +460,25 @@ def _fmt_metric_row(name: str, arch: str, m: EvalMetrics) -> str:
     )
 
 
+def _fmt_contact_row(name: str, arch: str, c: ContactOnsetMetrics) -> str:
+    return (
+        f"| {name} | `{arch}` | `{c.contact_mae_step1:.6f}` | **`{c.contact_mae:.6f}`** | "
+        f"**`{c.post_contact_overclose:.6f}`** | **{100.0 * c.post_contact_overclose_rate:.1f}%** | "
+        f"{100.0 * c.contact_sign_acc:.1f}% | {c.num_contact_samples} |"
+    )
+
+
 def format_markdown_table(report: ComparisonReport) -> str:
-    """Format a ComparisonReport into a clean Markdown report with overall and per-task tables."""
+    """Format a ComparisonReport into a clean Markdown report with overall, contact-onset, and per-task tables."""
     header = (
         "| Model | Arch | Norm Loss | MAE (step 1) | MAE (all) | "
         "Active MAE | Active Sign Acc | Active / Total |\n"
+        "|---|---|---:|---:|---:|---:|---:|---:|"
+    )
+    radius = report.models[0].contact_onset.window_radius if report.models else 10
+    contact_header = (
+        "| Model | Arch | Contact MAE (step 1) | Contact MAE (all) | "
+        "Post-Contact Overclose | Overclose Rate | Contact Sign Acc | Window Samples |\n"
         "|---|---|---:|---:|---:|---:|---:|---:|"
     )
     lines = [
@@ -337,6 +491,10 @@ def format_markdown_table(report: ComparisonReport) -> str:
     for model in report.models:
         lines.append(_fmt_metric_row(model.name, model.arch, model.overall))
 
+    lines.extend(["", f"## Contact-Onset Braking Window (`contact_start ± {radius}` frames)", "", contact_header])
+    for model in report.models:
+        lines.append(_fmt_contact_row(model.name, model.arch, model.contact_onset))
+
     if len(report.tasks) > 1:
         lines.extend(["", "## Per-Task Breakdown"])
         for task in report.tasks:
@@ -344,6 +502,10 @@ def format_markdown_table(report: ComparisonReport) -> str:
             for model in report.models:
                 if task in model.by_task:
                     lines.append(_fmt_metric_row(model.name, model.arch, model.by_task[task]))
+            lines.extend(["", f"#### `{task}` — Contact-Onset Braking Window (`±{radius}f`)", "", contact_header])
+            for model in report.models:
+                if task in model.contact_onset_by_task:
+                    lines.append(_fmt_contact_row(model.name, model.arch, model.contact_onset_by_task[task]))
 
     return "\n".join(lines) + "\n"
 
@@ -368,6 +530,10 @@ def report_to_json_dict(report: ComparisonReport) -> dict[str, Any]:
                 "checkpoint_path": m.checkpoint_path,
                 "overall": _sanitize_metrics(m.overall),
                 "by_task": {t: _sanitize_metrics(tm) for t, tm in m.by_task.items()},
+                "contact_onset": asdict(m.contact_onset),
+                "contact_onset_by_task": {
+                    t: asdict(cm) for t, cm in m.contact_onset_by_task.items()
+                },
             }
             for m in report.models
         ],

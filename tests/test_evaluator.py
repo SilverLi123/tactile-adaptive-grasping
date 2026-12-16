@@ -141,9 +141,17 @@ def test_compare_checkpoints_overall_and_by_task(tmp_path: Path) -> None:
         assert m.overall.num_samples == len(val_ds)
         assert set(m.by_task.keys()) == {"task_rigid", "task_soft"}
         assert sum(tm.num_samples for tm in m.by_task.values()) == m.overall.num_samples
+        assert m.contact_onset.num_contact_samples > 0
+        assert m.contact_onset.num_post_contact_samples > 0
+        assert m.contact_onset.post_contact_overclose >= 0.0
+        assert set(m.contact_onset_by_task.keys()) == {"task_rigid", "task_soft"}
+
+    # Zero baseline never squeezes harder than steady-hold post-contact targets (target=0, pred=0 -> overclose=0)
+    assert report.models[0].contact_onset.post_contact_overclose == 0.0
 
     md = format_markdown_table(report)
     assert "## Overall Metrics" in md
+    assert "## Contact-Onset Braking Window" in md
     assert "## Per-Task Breakdown" in md
     assert "### `task_soft`" in md
     assert "### `task_rigid`" in md
@@ -152,6 +160,7 @@ def test_compare_checkpoints_overall_and_by_task(tmp_path: Path) -> None:
     json_dict = report_to_json_dict(report)
     # Zero baseline NaN loss is serialized cleanly as None (valid strict JSON)
     assert json_dict["models"][0]["overall"]["loss"] is None
+    assert "contact_onset" in json_dict["models"][0]
     json.dumps(json_dict, allow_nan=False)
 
     # Evaluating split="all" simulates an unseen-object test set where all segments are evaluated

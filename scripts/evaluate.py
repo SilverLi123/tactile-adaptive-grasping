@@ -56,6 +56,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--object-only", action="store_true", help="Restrict to object_grasp segments.")
     parser.add_argument("--min-bilateral-run", type=int, default=0)
     parser.add_argument("--trim-end-frames", type=int, default=0)
+    parser.add_argument(
+        "--contact-window-radius",
+        type=int,
+        default=10,
+        help="Half-window in frames around contact_start for braking/overclose metrics.",
+    )
     parser.add_argument("--cache-in-memory", action="store_true")
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--device", default="auto")
@@ -96,54 +102,48 @@ def _save_metrics_comparison_plot(output_path: Path, report: ComparisonReport) -
     n_models = len(report.models)
     width = 0.78 / max(n_models, 1)
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(max(11, 3.2 * len(groups) + 5), 4.8))
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(max(15, 4.0 * len(groups) + 6), 4.8))
 
     for m_idx, model in enumerate(report.models):
         offset = (m_idx - (n_models - 1) / 2.0) * width
         active_maes = []
-        sign_accs = []
+        contact_maes = []
+        overcloses = []
         for g in groups:
             metrics = model.overall if g == "overall" else model.by_task[g]
+            c_metrics = model.contact_onset if g == "overall" else model.contact_onset_by_task[g]
             active_maes.append(metrics.active_mae)
-            sign_accs.append(100.0 * metrics.active_sign_acc)
+            contact_maes.append(c_metrics.contact_mae)
+            overcloses.append(c_metrics.post_contact_overclose)
 
         bars1 = ax1.bar(x + offset, active_maes, width=width * 0.92, label=model.name)
-        bars2 = ax2.bar(x + offset, sign_accs, width=width * 0.92, label=model.name)
-        for bar, val in zip(bars1, active_maes):
-            ax1.text(
-                bar.get_x() + bar.get_width() / 2.0,
-                bar.get_height(),
-                f"{val:.4f}",
-                ha="center",
-                va="bottom",
-                fontsize=7,
-                rotation=20,
-            )
-        for bar, val in zip(bars2, sign_accs):
-            ax2.text(
-                bar.get_x() + bar.get_width() / 2.0,
-                bar.get_height(),
-                f"{val:.1f}%",
-                ha="center",
-                va="bottom",
-                fontsize=7,
-                rotation=20,
-            )
+        bars2 = ax2.bar(x + offset, contact_maes, width=width * 0.92, label=model.name)
+        bars3 = ax3.bar(x + offset, overcloses, width=width * 0.92, label=model.name)
+        for ax, bars, vals in ((ax1, bars1, active_maes), (ax2, bars2, contact_maes), (ax3, bars3, overcloses)):
+            for bar, val in zip(bars, vals):
+                ax.text(
+                    bar.get_x() + bar.get_width() / 2.0,
+                    bar.get_height(),
+                    f"{val:.4f}",
+                    ha="center",
+                    va="bottom",
+                    fontsize=7,
+                    rotation=20,
+                )
 
+    radius = report.models[0].contact_onset.window_radius if report.models else 10
     ax1.set_title("Active-Frame MAE (Lower is Better)")
     ax1.set_ylabel("MAE (gripper pos units)")
-    ax1.set_xticks(x)
-    ax1.set_xticklabels(group_labels, rotation=15, ha="right")
-    ax1.grid(True, axis="y", alpha=0.3)
-    ax1.legend(fontsize=8)
+    ax2.set_title(f"Contact-Onset MAE (±{radius}f, Lower is Better)")
+    ax2.set_ylabel("MAE (gripper pos units)")
+    ax3.set_title(f"Post-Contact Overclose (+{radius}f, Lower is Better)")
+    ax3.set_ylabel("Over-Closing Error")
 
-    ax2.set_title("Active-Frame Sign Accuracy (Higher is Better)")
-    ax2.set_ylabel("Accuracy (%)")
-    ax2.set_ylim(0, 108)
-    ax2.set_xticks(x)
-    ax2.set_xticklabels(group_labels, rotation=15, ha="right")
-    ax2.grid(True, axis="y", alpha=0.3)
-    ax2.legend(fontsize=8)
+    for ax in (ax1, ax2, ax3):
+        ax.set_xticks(x)
+        ax.set_xticklabels(group_labels, rotation=15, ha="right")
+        ax.grid(True, axis="y", alpha=0.3)
+        ax.legend(fontsize=8)
 
     fig.suptitle(f"Model Comparison: {report.processed_dir.name} (split={report.split})")
     fig.tight_layout()
@@ -212,6 +212,7 @@ def main() -> None:
         min_bilateral_run=args.min_bilateral_run,
         batch_size=args.batch_size,
         loss_type=args.loss_type,
+        contact_window_radius=args.contact_window_radius,
         cache_in_memory=args.cache_in_memory,
         num_workers=args.num_workers,
         device=args.device,
