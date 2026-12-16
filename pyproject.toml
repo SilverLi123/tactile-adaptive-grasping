@@ -19,10 +19,19 @@ dependencies = [
     "tqdm>=4.66.0",
 ]
 
+[project.optional-dependencies]
+sim = [
+    "mujoco>=3.2.0",
+    "xtac-umi-description @ git+https://github.com/XenseRobotics-AI/xtac-umi-description.git",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
 ]
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tactile_grasping"]
