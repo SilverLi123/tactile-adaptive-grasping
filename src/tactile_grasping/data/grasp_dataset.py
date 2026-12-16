@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 import torch
 from PIL import Image
 from torch.utils.data import Dataset
+from tqdm import tqdm
 
 from tactile_grasping.data.grasp_segmentation import (
     HandSide,
@@ -168,6 +169,7 @@ def build_processed_dataset(
     dataset_dirs: str | Path | Sequence[str | Path],
     output_dir: str | Path,
     config: DatasetBuildConfig | None = None,
+    show_progress: bool = False,
 ) -> ProcessedDatasetSummary:
     """Extract, align, resize, and pack grasp segments from one or more TacVerse datasets."""
     cfg = config or DatasetBuildConfig()
@@ -209,7 +211,12 @@ def build_processed_dataset(
     seg_counter = 0
 
     # 2. Extract segments, decode aligned tactile videos, resize, and save .npz shards
-    for dataset_dir, task_name, ep_idx in episode_plan:
+    episode_iter = (
+        tqdm(episode_plan, desc="Packing episodes", unit="ep", dynamic_ncols=True)
+        if show_progress
+        else episode_plan
+    )
+    for dataset_dir, task_name, ep_idx in episode_iter:
         split = splits[(task_name, ep_idx)]
         episode = load_episode_records(dataset_dir, episode_index=ep_idx)
         meta_refs = load_episode_reference_frames(dataset_dir, episode_index=ep_idx)
@@ -359,6 +366,7 @@ class TactileGraspDataset(Dataset[dict[str, torch.Tensor]]):
         min_bilateral_run: int = 0,
         cache_in_memory: bool = False,
         lru_cache_size: int = 8,
+        show_progress: bool = False,
     ) -> None:
         if split not in ("train", "val", "all"):
             raise ValueError("split must be 'train', 'val', or 'all'")
@@ -413,7 +421,15 @@ class TactileGraspDataset(Dataset[dict[str, torch.Tensor]]):
         self._lru_cache: OrderedDict[int, dict[str, np.ndarray]] = OrderedDict()
 
         if self.cache_in_memory:
-            for seg_idx in range(len(self.segments)):
+            seg_indices = range(len(self.segments))
+            if show_progress and len(self.segments) > 0:
+                seg_indices = tqdm(
+                    seg_indices,
+                    desc=f"Loading {split} segments to RAM",
+                    unit="seg",
+                    dynamic_ncols=True,
+                )
+            for seg_idx in seg_indices:
                 self._mem_cache[seg_idx] = self._read_segment_npz(seg_idx)
 
     def _read_segment_npz(self, seg_idx: int) -> dict[str, np.ndarray]:

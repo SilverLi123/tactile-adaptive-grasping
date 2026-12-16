@@ -83,7 +83,12 @@ def main() -> None:
     print(f"  output: {output_dir}")
     print(f"  image : {build_cfg.image_size} | val_ratio={build_cfg.val_ratio}")
 
-    summary = build_processed_dataset(dataset_dirs=dataset_dirs, output_dir=output_dir, config=build_cfg)
+    summary = build_processed_dataset(
+        dataset_dirs=dataset_dirs,
+        output_dir=output_dir,
+        config=build_cfg,
+        show_progress=True,
+    )
 
     print("\n=== Processed Dataset Summary ===")
     print(f"Episodes processed : {summary.num_episodes_processed}")
