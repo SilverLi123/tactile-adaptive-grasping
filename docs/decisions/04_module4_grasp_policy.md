@@ -2,14 +2,17 @@
 
 ## 1. 统一多架构策略设计（`TactileGraspPolicy`）
 
-对照 `docs/plan.md` 第 4.3 节与第 5 节的对比实验需求，Module 4 用单一模型类 `TactileGraspPolicy` 通过 `PolicyConfig.arch` 统一支持 4 种可公平对比的策略架构：
+对照 `docs/plan.md` 第 4.3 节与第 5 节的对比实验需求，Module 4 用单一模型类 `TactileGraspPolicy` 通过 `PolicyConfig.arch` 统一支持 7 种可公平对比的策略架构（涵盖 v1 基线与 v2 残差防过拟合架构）：
 
-| 模式（`arch`） | 输入模态 | 时序融合方式 | 默认可训练参数量 | 研究角色 |
+| 模式（`arch`） | 输入模态 | 时序融合与编码方式 | 默认可训练参数量 | 研究角色 |
 |---|---|---|---:|---|
 | `no_tactile` | 仅夹爪历史开合度 `(B, H, 1)` | 展平 `(B, H)` → MLP | **17,668** | 无触觉对照基线（验证触觉反馈必要性） |
-| `force_gru` | 双指 12 维物理合力 + 夹爪开合度 | `LayerNorm` 投影 + 状态投影 → 单层 GRU → MLP | **121,348** | 纯物理力模态消融（对齐 FARM 论文与真机 `xensesdk` `ForceResultant`） |
-| `cnn_mlp` | 双侧触觉图 + 夹爪开合度 | 每帧共享 CNN + 状态投影拼接 → 展平 `(B, H*160)` → MLP | **344,260** | 核心视触觉行为克隆基线 |
-| `cnn_gru` | 双侧触觉图 + 夹爪开合度 | 每帧共享 CNN + 状态投影拼接 → 单层 GRU → 取末步 `(B, 128)` → MLP | **390,084** | 时序动态建模进阶版（捕捉刚度变化与滑移） |
+| `force_gru` | 双指 12 维物理合力 + 夹爪开合度 | `LayerNorm` 投影 + 状态投影 → GRU → MLP | **121,348** | 纯物理力基线（对齐 FARM 与真机 `xensesdk`） |
+| `res_force_gru` | `sign(f)·log1p(|f|)` 压缩物理力 + 夹爪 | 本体主支路 `base_head` + Zero-Init 力残差 GRU | **139,016** | 抗 OOD 力的极速物理力升级版 |
+| `cnn_mlp` | 双侧触觉图 + 夹爪开合度 | 共享 `TactileEncoder` + 展平 `(B, H*160)` → MLP | **344,260** | 核心视触觉行为克隆基线 |
+| `cnn_gru` | 双侧触觉图 + 夹爪开合度 | 共享 `TactileEncoder` + 单层 GRU → MLP | **390,084** | 时序视触觉基线 |
+| `res_cnn_gru` | 双侧触觉图 + 夹爪开合度 | `CompactTactileEncoder`（Avg+Max 池化 + Dropout）+ Zero-Init 残差 GRU | **276,808** | 专治 CNN 过拟合与小物体稀释的纯图像升级版 |
+| `res_multimodal_gru` | 双侧触觉图 + `log1p` 物理力 + 夹爪 | `CompactTactileEncoder` + 力编码 + Zero-Init 残差 GRU | **302,344** | 全能主力冲冠版（软物看图 + 脆物/硬物看力） |
 
 ## 2. 关键实现决策
 

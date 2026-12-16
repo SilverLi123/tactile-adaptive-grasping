@@ -16,6 +16,7 @@ from tactile_grasping.models import PolicyConfig
 from tactile_grasping.train import (
     EvalMetrics,
     TrainConfig,
+    augment_tactile_batch,
     evaluate_policy,
     evaluate_zero_baseline,
     load_checkpoint,
@@ -101,7 +102,18 @@ def _create_tiny_processed_dataset(root: Path, image_size: tuple[int, int] = (16
     return root
 
 
-@pytest.mark.parametrize("arch", ["no_tactile", "force_gru", "cnn_mlp", "cnn_gru"])
+@pytest.mark.parametrize(
+    "arch",
+    [
+        "no_tactile",
+        "force_gru",
+        "res_force_gru",
+        "cnn_mlp",
+        "cnn_gru",
+        "res_cnn_gru",
+        "res_multimodal_gru",
+    ],
+)
 def test_train_policy_end_to_end_and_checkpoint_reload(tmp_path: Path, arch: str) -> None:
     proc_dir = _create_tiny_processed_dataset(tmp_path / "processed")
     train_ds = TactileGraspDataset(proc_dir, split="train", history_len=4, horizon=4, cache_in_memory=True)
@@ -232,8 +244,21 @@ def test_load_tactile_false_and_raw_uint8_training(tmp_path: Path) -> None:
         tr_raw,
         va_raw,
         PolicyConfig(arch="cnn_gru", history_len=4, horizon=4, hidden_dim=16, tactile_embed_dim=16, gru_hidden_dim=16),
-        TrainConfig(epochs=2, batch_size=8, device="cpu", seed=3),
+        TrainConfig(epochs=2, batch_size=8, device="cpu", seed=3, use_tactile_aug=True),
         tmp_path / "run_gru_fast",
         verbose=False,
     )
     assert res2.best_checkpoint.exists()
+
+
+def test_augment_tactile_batch_preserves_shape_and_bounds() -> None:
+    torch.manual_seed(0)
+    x_diff = torch.zeros(4, 4, 6, 32, 56, dtype=torch.float32)
+    aug_diff = augment_tactile_batch(x_diff, use_diff=True)
+    assert aug_diff.shape == x_diff.shape
+    assert float(aug_diff.min()) >= -1.0 and float(aug_diff.max()) <= 1.0
+    assert not torch.allclose(aug_diff, x_diff)
+
+    x_raw = torch.full((4, 4, 6, 32, 56), 0.5, dtype=torch.float32)
+    aug_raw = augment_tactile_batch(x_raw, use_diff=False)
+    assert float(aug_raw.min()) >= 0.0 and float(aug_raw.max()) <= 1.0

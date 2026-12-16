@@ -6,10 +6,26 @@ import numpy as np
 import pytest
 import torch
 
-from tactile_grasping.models import PolicyConfig, TactileEncoder, TactileGraspPolicy
+from tactile_grasping.models import (
+    CompactTactileEncoder,
+    PolicyConfig,
+    TactileEncoder,
+    TactileGraspPolicy,
+)
 
 
-@pytest.mark.parametrize("arch", ["no_tactile", "force_gru", "cnn_mlp", "cnn_gru"])
+@pytest.mark.parametrize(
+    "arch",
+    [
+        "no_tactile",
+        "force_gru",
+        "res_force_gru",
+        "cnn_mlp",
+        "cnn_gru",
+        "res_cnn_gru",
+        "res_multimodal_gru",
+    ],
+)
 def test_policy_forward_shapes_and_gradients(arch: str) -> None:
     cfg = PolicyConfig(arch=arch, history_len=4, horizon=4)  # type: ignore[arg-type]
     policy = TactileGraspPolicy(cfg)
@@ -139,3 +155,85 @@ def test_force_gru_ignores_images_and_preserves_legacy_state_dict() -> None:
     with torch.no_grad():
         out_reloaded = reloaded.predict_delta(None, gripper_pos, force=force)
     assert torch.allclose(out_none, out_reloaded, atol=1e-6)
+
+
+def test_res_force_gru_zero_init_log_compression_and_gradient_wakeup() -> None:
+    cfg = PolicyConfig(arch="res_force_gru", history_len=4, horizon=4, hidden_dim=32, dropout=0.0)
+    policy = TactileGraspPolicy(cfg)
+    policy.eval()
+
+    # 1) Signed log1p compression bounds extreme forces symmetrically while preserving small signals
+    raw_force = torch.tensor([[[-10.0, -0.05, 0.0, 0.05, 10.0] + [0.0] * 7]], dtype=torch.float32)
+    compressed = policy.normalize_force(raw_force)
+    assert torch.isclose(compressed[0, 0, 0], -compressed[0, 0, 4], atol=1e-6)
+    assert abs(float(compressed[0, 0, 4])) < 2.5  # log1p(10) ~ 2.398
+
+    # 2) At init, zero-initialized residual branch outputs exact 0 regardless of force input
+    gripper_pos = torch.rand(3, 4, 1)
+    with torch.no_grad():
+        out_zero_f = policy(None, gripper_pos, force=torch.zeros(3, 4, 12))
+        out_huge_f = policy(None, gripper_pos, force=torch.randn(3, 4, 12) * 50.0)
+        assert policy.base_head is not None
+        out_base = policy.base_head(gripper_pos.flatten(start_dim=1))
+    assert torch.allclose(out_zero_f, out_base, atol=1e-6)
+    assert torch.allclose(out_huge_f, out_base, atol=1e-6)
+
+    # 3) After 2 AdamW steps, the residual branch wakes up and responds to force input
+    policy.train()
+    opt = torch.optim.AdamW(policy.parameters(), lr=1e-2)
+    target = torch.ones(3, 4)
+    force = torch.randn(3, 4, 12)
+    assert policy.force_encoder is not None
+    before_w = policy.force_encoder[0].weight.detach().clone()
+    for _ in range(3):
+        opt.zero_grad()
+        loss = (policy(None, gripper_pos, force=force) - target).pow(2).mean()
+        loss.backward()
+        opt.step()
+    assert not torch.allclose(policy.force_encoder[0].weight.detach(), before_w)
+
+
+def test_compact_encoder_and_res_multimodal_gru_zero_init_and_reload() -> None:
+    enc = CompactTactileEncoder(in_channels=6, embed_dim=64, dropout=0.2)
+    enc.eval()
+    for h, w in [(64, 112), (128, 224)]:
+        assert enc(torch.randn(2, 6, h, w)).shape == (2, 64)
+
+    cfg = PolicyConfig(
+        arch="res_multimodal_gru",
+        history_len=4,
+        horizon=4,
+        tactile_embed_dim=64,
+        hidden_dim=32,
+        gru_hidden_dim=32,
+        dropout=0.0,
+    )
+    policy = TactileGraspPolicy(cfg)
+    policy.eval()
+
+    gripper_pos = torch.rand(2, 4, 1)
+    tactile = torch.randn(2, 4, 6, 32, 56)
+    force = torch.randn(2, 4, 12)
+    with torch.no_grad():
+        assert policy.base_head is not None
+        out_base = policy.base_head(gripper_pos.flatten(start_dim=1))
+        out_init = policy(tactile, gripper_pos, force=force)
+    assert torch.allclose(out_init, out_base, atol=1e-6)
+
+    # Missing either modality raises a clear error
+    with pytest.raises(ValueError, match="requires tactile"):
+        policy(None, gripper_pos, force=force)
+    with pytest.raises(ValueError, match="requires force"):
+        policy(tactile, gripper_pos, force=None)
+
+    # Verify strict state_dict reload preserves force & action buffers
+    policy.set_force_stats(np.zeros(12, dtype=np.float32), np.full(12, 2.0, dtype=np.float32))
+    reloaded = TactileGraspPolicy(cfg)
+    reloaded.load_state_dict(policy.state_dict())
+    reloaded.eval()
+    with torch.no_grad():
+        assert torch.allclose(
+            policy.predict_delta(tactile, gripper_pos, force=force),
+            reloaded.predict_delta(tactile, gripper_pos, force=force),
+            atol=1e-6,
+        )

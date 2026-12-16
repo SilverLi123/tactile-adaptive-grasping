@@ -565,11 +565,16 @@ class TactileGraspDataset(Dataset[dict[str, torch.Tensor]]):
         return np.concatenate(chunks, axis=0)
 
 
-def compute_force_stats(dataset: TactileGraspDataset) -> tuple[np.ndarray, np.ndarray]:
+def compute_force_stats(
+    dataset: TactileGraspDataset,
+    log_compress: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
     """Compute per-channel (mean, std) of 12-D bilateral force without loading tactile images."""
     forces = dataset.get_all_forces()
     if len(forces) == 0:
         raise ValueError("Cannot compute force stats on an empty dataset.")
+    if log_compress:
+        forces = np.sign(forces) * np.log1p(np.abs(forces))
     mean = np.mean(forces, axis=0).astype(np.float32)
     std = np.std(forces, axis=0).astype(np.float32)
     return mean, std

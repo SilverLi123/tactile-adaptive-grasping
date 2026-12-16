@@ -40,7 +40,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--arch",
-        choices=("no_tactile", "force_gru", "cnn_mlp", "cnn_gru"),
+        choices=(
+            "no_tactile",
+            "force_gru",
+            "res_force_gru",
+            "cnn_mlp",
+            "cnn_gru",
+            "res_cnn_gru",
+            "res_multimodal_gru",
+        ),
         default="cnn_mlp",
         help="Policy architecture to train.",
     )
@@ -88,6 +96,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=0, help="PyTorch DataLoader worker count.")
     parser.add_argument("--device", default="auto", help="Compute device: 'auto', 'cuda', or 'cpu'.")
     parser.add_argument("--no-amp", action="store_true", help="Disable CUDA automatic mixed precision (FP16).")
+    parser.add_argument(
+        "--tactile-aug",
+        action="store_true",
+        help="Enable lightweight GPU tactile image augmentation during training to curb CNN overfitting.",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     return parser.parse_args()
 
@@ -221,6 +234,7 @@ def main() -> None:
         seed=args.seed,
         device=args.device,
         use_amp=not args.no_amp,
+        use_tactile_aug=args.tactile_aug,
     )
 
     result = train_policy(

@@ -42,6 +42,7 @@ class TrainConfig:
     seed: int = 42
     device: str = "auto"
     use_amp: bool = True
+    use_tactile_aug: bool = False
 
     def validate(self) -> None:
         if self.epochs < 1:
@@ -137,6 +138,46 @@ def prepare_tactile_batch(
         right = right / 255.0
 
     return torch.cat([left, right], dim=-1).permute(0, 1, 4, 2, 3).contiguous()
+
+
+def augment_tactile_batch(
+    tactile: torch.Tensor,
+    use_diff: bool = True,
+    gain_jitter: float = 0.15,
+    bias_jitter: float = 0.02,
+    noise_std: float = 0.015,
+    max_shift: int = 4,
+) -> torch.Tensor:
+    """Apply lightweight, temporally-consistent GPU augmentation to tactile batches (B, H, C, h, w).
+
+    Applies identical contrast/bias/shift across all H history frames of each sample to simulate
+    cross-episode lighting, reference-frame drift, and minor sensor alignment variations without
+    introducing artificial frame-to-frame flicker.
+    """
+    bsz, _, channels, height, width = tactile.shape
+    device = tactile.device
+    dtype = tactile.dtype
+    out = tactile
+
+    if gain_jitter > 0.0:
+        scale = 1.0 + (torch.rand((bsz, 1, 1, 1, 1), device=device, dtype=dtype) * 2.0 - 1.0) * gain_jitter
+        out = out * scale
+
+    if bias_jitter > 0.0:
+        bias = (torch.rand((bsz, 1, channels, 1, 1), device=device, dtype=dtype) * 2.0 - 1.0) * bias_jitter
+        out = out + bias
+
+    if max_shift > 0 and height > 2 * max_shift and width > 2 * max_shift:
+        dy = int(torch.randint(-max_shift, max_shift + 1, (1,)).item())
+        dx = int(torch.randint(-max_shift, max_shift + 1, (1,)).item())
+        if dy != 0 or dx != 0:
+            out = torch.roll(out, shifts=(dy, dx), dims=(-2, -1))
+
+    if noise_std > 0.0:
+        out = out + torch.randn_like(out) * noise_std
+
+    low = -1.0 if use_diff else 0.0
+    return torch.clamp(out, min=low, max=1.0)
 
 
 def compute_metrics_from_arrays(
@@ -339,7 +380,9 @@ def train_policy(
     policy = TactileGraspPolicy(policy_config).to(device)
     policy.set_action_stats(train_stats.mean, train_stats.std)
     if policy_config.uses_force:
-        force_mean, force_std = compute_force_stats(train_dataset)
+        force_mean, force_std = compute_force_stats(
+            train_dataset, log_compress=policy_config.uses_log_force
+        )
         policy.set_force_stats(force_mean, force_std)
 
     if train_config.use_weighted_sampler:
@@ -426,6 +469,8 @@ def train_policy(
                 if use_tactile
                 else None
             )
+            if tactile is not None and train_config.use_tactile_aug:
+                tactile = augment_tactile_batch(tactile, use_diff=train_dataset.use_diff)
             force = batch["force"].to(device, non_blocking=True) if use_force else None
             gripper_pos = batch["gripper_pos"].to(device, non_blocking=True)
             target_delta = batch["target_delta"].to(device, non_blocking=True)
