@@ -29,8 +29,10 @@
      - 推理阶段 `predict_delta()` 自动反标准化输出真实物理尺度增量 $\widehat{\Delta w}$。
 5. **严格隔离的无触觉与物理力消融**：
    - `no_tactile` 模式下不构建触觉编码器且完全忽略 `tactile` 参数（单测已验证输入全零与高幅随机噪声时输出严格一致）；
-   - `force_gru` 仅注册 `force_mean / force_std` 缓冲区（仅在训练集拟合，避免破坏旧版 `no_tactile / cnn_mlp / cnn_gru` 权重的 `state_dict` 严格加载），训练与评测时自动跳过图像加载（`load_tactile=False`）。
+   - `force_gru` / `res_force_gru` / `res_multimodal_gru` 仅在用到力时注册 `force_mean / force_std` 缓冲区（仅在训练集拟合，避免破坏旧版权重 `state_dict` 严格加载），且纯力架构训练与评测时自动跳过图像加载（`load_tactile=False`）。
+6. **防闭环因果混淆解耦开关（`current_state_only` / `--current-state-only`）**：
+   - 开启后屏蔽过去 `H-1` 帧夹爪开合度（仅保留当前帧 `w(t)`，彻底堵死速度惯性 Copycat 作弊），同时保留完整 `H` 帧触觉力或触觉图像序列供 GRU 提取时序接触动态；单测严格验证修改历史夹爪位置输出不变、修改历史触觉输出响应，且对旧权重 100% 向后兼容。
 
 ## 3. 单元测试验证
 
-- `tests/test_grasp_policy.py` 与全仓库共 **48 项测试全部通过（0 warning）**，验证了全部 4 种架构的前向输出形状、全参数梯度流通、`no_tactile / force_gru` 图像隔离、旧权重 `state_dict` 向后兼容、任意图像分辨率兼容以及标准化缓冲区持久化一致性。
+- `tests/test_grasp_policy.py` 与全仓库共 **78 项测试全部通过（0 warning）**，验证了全部 7 种架构的前向输出形状、全参数梯度流通、`no_tactile / force_gru` 图像隔离、`current_state_only` 零位置历史泄漏、旧权重 `state_dict` 向后兼容、任意图像分辨率兼容以及标准化缓冲区持久化一致性。

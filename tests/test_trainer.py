@@ -226,16 +226,27 @@ def test_load_tactile_false_and_raw_uint8_training(tmp_path: Path) -> None:
     )
     assert res1.best_checkpoint.exists()
 
-    # 1b) force_gru also trains cleanly with load_tactile=False (zero image I/O)
+    # 1b) force_gru also trains cleanly with load_tactile=False (zero image I/O) and current_state_only=True
     res_force = train_policy(
         tr_no_tac,
         va_no_tac,
-        PolicyConfig(arch="force_gru", history_len=4, horizon=4, hidden_dim=16, force_embed_dim=16, gru_hidden_dim=16),
+        PolicyConfig(
+            arch="res_force_gru",
+            history_len=4,
+            horizon=4,
+            hidden_dim=16,
+            force_embed_dim=16,
+            gru_hidden_dim=16,
+            current_state_only=True,
+        ),
         TrainConfig(epochs=2, batch_size=8, device="cpu", seed=3),
         tmp_path / "run_force_fast",
         verbose=False,
     )
     assert res_force.best_checkpoint.exists()
+    reloaded_force, payload_force = load_checkpoint(res_force.best_checkpoint, device="cpu")
+    assert payload_force["policy_config"]["current_state_only"] is True
+    assert reloaded_force.config.current_state_only is True
 
     # 2) cnn_gru with return_raw_uint8=True trains cleanly end to end
     tr_raw = TactileGraspDataset(proc_dir, split="train", return_raw_uint8=True, cache_in_memory=True)

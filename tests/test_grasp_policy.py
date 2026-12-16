@@ -237,3 +237,51 @@ def test_compact_encoder_and_res_multimodal_gru_zero_init_and_reload() -> None:
             reloaded.predict_delta(tactile, gripper_pos, force=force),
             atol=1e-6,
         )
+
+
+@pytest.mark.parametrize(
+    "arch",
+    ["no_tactile", "force_gru", "res_force_gru", "res_cnn_gru", "res_multimodal_gru"],
+)
+def test_current_state_only_masks_past_positions_but_keeps_tactile_history(arch: str) -> None:
+    cfg = PolicyConfig(
+        arch=arch,  # type: ignore[arg-type]
+        history_len=4,
+        horizon=4,
+        tactile_embed_dim=32,
+        hidden_dim=32,
+        gru_hidden_dim=32,
+        dropout=0.0,
+        current_state_only=True,
+    )
+    policy = TactileGraspPolicy(cfg)
+    # Give residual output layer non-zero weights so tactile sensitivity is observable
+    if cfg.is_residual:
+        torch.nn.init.normal_(policy.head[-1].weight, std=0.2)
+    policy.eval()
+
+    g1 = torch.rand(2, 4, 1)
+    g2 = g1.clone()
+    g2[:, :-1, :] = torch.randn(2, 3, 1) * 50.0  # drastically alter past gripper positions
+
+    tactile = torch.randn(2, 4, 6, 32, 56)
+    force = torch.randn(2, 4, 12)
+
+    with torch.no_grad():
+        out1 = policy(tactile, g1, force=force)
+        out2 = policy(tactile, g2, force=force)
+    assert torch.allclose(out1, out2, atol=1e-6)
+
+    # Confirm past tactile/force history STILL influences GRU output
+    if cfg.uses_force:
+        f_alt = force.clone()
+        f_alt[:, :-1, :] += 5.0
+        with torch.no_grad():
+            out_f_alt = policy(tactile, g1, force=f_alt)
+        assert not torch.allclose(out1, out_f_alt)
+    elif cfg.uses_tactile_images:
+        t_alt = tactile.clone()
+        t_alt[:, :-1, ...] += 2.0
+        with torch.no_grad():
+            out_t_alt = policy(t_alt, g1, force=force)
+        assert not torch.allclose(out1, out_t_alt)

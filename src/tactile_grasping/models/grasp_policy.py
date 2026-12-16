@@ -46,6 +46,7 @@ class PolicyConfig:
     hidden_dim: int = 128
     gru_hidden_dim: int = 128
     dropout: float = 0.1
+    current_state_only: bool = False
 
     @property
     def uses_tactile_images(self) -> bool:
@@ -174,8 +175,14 @@ class TactileGraspPolicy(nn.Module):
         self.gru: nn.GRU | None = None
         self.base_head: nn.Module | None = None
 
+        base_state_in_dim = (
+            self.config.state_dim
+            if self.config.current_state_only
+            else self.config.history_len * self.config.state_dim
+        )
+
         if self.config.arch == "no_tactile":
-            head_in_dim = self.config.history_len * self.config.state_dim
+            head_in_dim = base_state_in_dim
         else:
             fused_dim = 0
             if self.config.uses_tactile_images:
@@ -226,9 +233,8 @@ class TactileGraspPolicy(nn.Module):
                 head_in_dim = self.config.gru_hidden_dim
 
             if self.config.is_residual:
-                base_in_dim = self.config.history_len * self.config.state_dim
                 self.base_head = nn.Sequential(
-                    nn.Linear(base_in_dim, self.config.hidden_dim),
+                    nn.Linear(base_state_in_dim, self.config.hidden_dim),
                     nn.ReLU(inplace=True),
                     nn.Dropout(p=self.config.dropout),
                     nn.Linear(self.config.hidden_dim, self.config.hidden_dim),
@@ -322,12 +328,12 @@ class TactileGraspPolicy(nn.Module):
             raise ValueError(f"Expected state_dim={self.config.state_dim}, got {state_dim}")
 
         if self.config.arch == "no_tactile":
-            if hist_len != self.config.history_len:
+            if not self.config.current_state_only and hist_len != self.config.history_len:
                 raise ValueError(
                     f"no_tactile expects history_len={self.config.history_len}, got {hist_len}"
                 )
-            flat_state = gripper_pos.flatten(start_dim=1)
-            return self.head(flat_state)
+            state_in = gripper_pos[:, -1:, :] if self.config.current_state_only else gripper_pos
+            return self.head(state_in.flatten(start_dim=1))
 
         feat_parts: list[torch.Tensor] = []
 
@@ -372,7 +378,14 @@ class TactileGraspPolicy(nn.Module):
             feat_parts.append(self.force_encoder(force_norm))
 
         assert self.state_encoder is not None
-        feat_parts.append(self.state_encoder(gripper_pos))
+        # When current_state_only=True, mask past gripper positions (anti-copycat) while
+        # preserving full H-frame tactile/force history for GRU temporal dynamics.
+        state_seq = (
+            gripper_pos[:, -1:, :].expand(-1, hist_len, -1)
+            if self.config.current_state_only
+            else gripper_pos
+        )
+        feat_parts.append(self.state_encoder(state_seq))
         fused = torch.cat(feat_parts, dim=-1)
 
         if self.config.arch == "cnn_mlp":
@@ -386,11 +399,12 @@ class TactileGraspPolicy(nn.Module):
         _, h_last = self.gru(fused)
         out = self.head(h_last[-1])
         if self.base_head is not None:
-            if hist_len != self.config.history_len:
+            if not self.config.current_state_only and hist_len != self.config.history_len:
                 raise ValueError(
                     f"{self.config.arch} expects history_len={self.config.history_len}, got {hist_len}"
                 )
-            base_out = self.base_head(gripper_pos.flatten(start_dim=1))
+            base_in = gripper_pos[:, -1:, :] if self.config.current_state_only else gripper_pos
+            base_out = self.base_head(base_in.flatten(start_dim=1))
             return base_out + out
         return out
 

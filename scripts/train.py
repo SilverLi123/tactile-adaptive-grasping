@@ -101,6 +101,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Enable lightweight GPU tactile image augmentation during training to curb CNN overfitting.",
     )
+    parser.add_argument(
+        "--current-state-only",
+        action="store_true",
+        help="Mask past gripper positions (keep only w[t]) while preserving H-frame tactile/force history to prevent closed-loop copycat causal confusion.",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     return parser.parse_args()
 
@@ -192,6 +197,7 @@ def main() -> None:
         history_len=args.history_len,
         horizon=args.horizon,
         dropout=args.dropout,
+        current_state_only=args.current_state_only,
     )
     needs_tactile = policy_cfg.uses_tactile_images
     train_ds = TactileGraspDataset(
