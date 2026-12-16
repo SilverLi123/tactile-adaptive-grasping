@@ -109,7 +109,7 @@ def _build_loss_fn(loss_type: LossType) -> nn.Module:
     return nn.MSELoss()
 
 
-def _compute_metrics_from_arrays(
+def compute_metrics_from_arrays(
     preds: np.ndarray,
     targets: np.ndarray,
     norm_loss: float,
@@ -156,7 +156,7 @@ def evaluate_zero_baseline(
     if len(targets) == 0:
         raise ValueError("Cannot evaluate zero baseline on an empty dataset.")
     preds = np.zeros_like(targets, dtype=np.float32)
-    return _compute_metrics_from_arrays(
+    return compute_metrics_from_arrays(
         preds=preds,
         targets=targets,
         norm_loss=float("nan"),
@@ -220,7 +220,7 @@ def evaluate_policy(
 
     preds_all = np.concatenate(pred_chunks, axis=0)
     targets_all = np.concatenate(target_chunks, axis=0)
-    metrics = _compute_metrics_from_arrays(
+    metrics = compute_metrics_from_arrays(
         preds=preds_all,
         targets=targets_all,
         norm_loss=total_loss / max(total_count, 1),
