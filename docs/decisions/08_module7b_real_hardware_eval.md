@@ -21,69 +21,39 @@ Module 7B 将 Module 7A 的通用闭环控制层（`ClosedLoopGraspController`�
    - **L2 丢帧容错与断连停机**：单帧 `None` 自动复用上一有效帧；连续失败达到 `max_consecutive_read_errors=5` 立即抛出异常安全退出并释锁。
    - **L3 优雅退出与平滑释爪**：`Ctrl-C` 或任意异常触发 `finally` 平滑张开至 `--initial-open`、`stop()`、`motor.disable()` 并释放双指传感器句柄。
 
+- **硬件配置与预设（`src/tactile_grasping/control/presets.py`）**：将固定硬件参数持久化至 `configs/real_hardware.yaml`（`--config` / `init` 向导），自动扫描 `outputs/runs/**/best.pt` 读取模型架构元信息，并内置 6 类常见刚度物体预设与推荐力护栏。
+- **同步诊断采集（`DiagnosticRecorder`）**：开启诊断采集后（默认开启，支持 `--record-data / --no-record-data` 或交互开关），每轮自动保存：
+  1. `diagnostics/<trial_id>_diag.npz`：与 Module 3 数据集字段同构，包含原始/去偏双指 6 维力、力零偏、模型完整多步预测 `raw_chunks (T, horizon)`、安全护栏标记、以及 `128×224 uint8` 双指触觉图像与无接触参考图（支持事后将同一段真实接触数据离线回放给任意其他模型做横向诊断）；
+  2. `diagnostics/<trial_id>_keyframes.png`：自动抽取“起点 → 接触瞬间 → 峰值受力 → 结束/保持” 4 个关键帧，拼出左右触觉图 + `|img - ref|` 差分热力图 + 动作/力读数，一键定位失败根因。
+
 ---
 
-## 3. 实验室真机泛化测试操作清单（4 步渐进上机）
+## 3. 实验室真机泛化测试操作清单
 
-> 在连接真实 XTac-UMI G1 的 Ubuntu 22.04+ 宿主机上按顺序执行（确保已安装 `xense.taccap` 与 `xensesdk`）：
+> 在连接真实 XTac-UMI G1 的 Ubuntu 22.04+ 宿主机上运行（确保已安装 `xense.taccap` 与 `xensesdk`）。
 
-### 第 1 步：零动作设备扫描（确认串口与左右手）
+### 方式 A：零参数交互菜单（推荐，全程数字点选、无需记参数）
 ```bash
-.venv/bin/python scripts/run_real_grasp.py --scan
+.venv/bin/python scripts/run_real_grasp.py
 ```
+按菜单顺序依次操作即可：
+1. 选 `[6]` 创建 `configs/real_hardware.yaml`（自动扫夹爪、填一次左右传感器 SN，之后永久复用）；
+2. 选 `[2]` 只读核验传感器（电机不上电，检查 `preflight/sensor_check.png` 朝向与受力）；
+3. 选 `[3]` Dry-Run 推理测试（电机不上电，用手捏硅胶垫看模型 `raw_dw` 刹车与推理耗时）；
+4. 选 `[4]` 开始真机泛化实验：自动列出 `outputs/runs/**/best.pt` 与 6 类预设物体，每组测完无需重连即可直接切换下一模型或下一物体，结束后自动刷新 `real_eval_summary.md` 与诊断关键帧图。
 
-### 第 2 步：只读传感器核验（电机不上电，10 秒核对图像朝向与力零偏）
+### 方式 B：极简短子命令（自动读取 `configs/real_hardware.yaml`）
 ```bash
-.venv/bin/python scripts/run_real_grasp.py \
-  --check-sensors \
-  --side right \
-  --left-sensor OP000001 \
-  --right-sensor OP000002 \
-  --output-dir outputs/real_eval/preflight
+.venv/bin/python scripts/run_real_grasp.py init
+.venv/bin/python scripts/run_real_grasp.py scan
+.venv/bin/python scripts/run_real_grasp.py check
+.venv/bin/python scripts/run_real_grasp.py dry -m ms_h1_force_gru
+.venv/bin/python scripts/run_real_grasp.py run -m ms_h1_force_gru -p paper_cup -n 5 --record-data
+.venv/bin/python scripts/run_real_grasp.py report
 ```
-打开 `outputs/real_eval/preflight/sensor_check.png`，确认：
-- 左右图均为横屏（`400×700`）且与实际左右指一致（否则加 `--swap-fingers` / 调 `--image-rotate`）；
-- 用手轻捏左右指尖硅胶垫，终端对应侧 `|F_L| / |F_R|` 明显上升。
-
-### 第 3 步：Dry-Run 实时推理验证（电机不上电，验证模型刹车反应与耗时）
-```bash
-.venv/bin/python scripts/run_real_grasp.py \
-  --dry-run \
-  --checkpoint outputs/runs/ms_h1_force_gru/best.pt \
-  --policy-name ms_h1_force_gru \
-  --object-name dry_check \
-  --trials 1 \
-  --left-sensor OP000001 \
-  --right-sensor OP000002
-```
-用手捏压硅胶垫，确认终端打印的 `dw` 随接触力增大迅速收敛至 `0`，且 `infer < 20 ms`（满足 30 Hz 实时节拍）。
-
-### 第 4 步：真机多物体泛化对比实验（建议顺序：硬物 → 软物 → 易碎物）
-建议测试集（每物体 × 每策略跑 `5` 次，使用完全相同的初始张开度与护栏参数）：
-- **刚性未见物体**：塑料瓶 / 木块 / 金属件（`--object-category unseen_rigid`）
-- **软质未见物体**：空纸杯 / 海绵 / 面包（`--object-category unseen_soft`）
-- **易碎未见物体**：生鸡蛋 / 圣女果 / 葡萄（`--object-category unseen_fragile`）
-
-示例命令（替换 `--checkpoint` 依次测 `no_tactile`、`res_force_gru`、`res_cnn_gru`、`res_multimodal_gru`）：
-```bash
-.venv/bin/python scripts/run_real_grasp.py \
-  --checkpoint outputs/runs/ms_h1_force_gru/best.pt \
-  --policy-name ms_h1_force_gru \
-  --object-name paper_cup \
-  --object-category unseen_soft \
-  --trials 5 \
-  --side right \
-  --left-sensor OP000001 \
-  --right-sensor OP000002 \
-  --approach-mode pre_contact_assist \
-  --soft-force-limit 4.0 \
-  --hard-force-limit 6.0 \
-  --output-dir outputs/real_eval/generalization_v1
-```
-每轮提示进入 `HOLDING` 后，提起夹爪或轻拉物体测试抗滑，按 `ENTER` 平滑释放并输入实测结果（`s` 成功 / `d` 压坏 / `l` 滑落 / `f` 失败），脚本会自动追加 `real_eval_log.jsonl` 并实时刷新 `real_eval_summary.md` 对比表。
 
 ---
 
 ## 4. 离线 Mock 验证状态
 
-- 新增纯软件 Mock 单测 `tests/test_xense_backend.py`（10 项测试，全程不触碰物理硬件），覆盖设备扫描、BGR→RGB 与竖转横旋转、`dry_run` 禁使能电机、`swap_fingers`、力模型免读图加速、丢帧容错与断连中止、`res_force_gru / res_cnn_gru / res_multimodal_gru`（含 `current_state_only`）端到端闭环，以及 JSONL 日志与报告生成。
+- 新增纯软件 Mock 单测 `tests/test_xense_backend.py`（12 项测试，全仓共 **90 项通过、0 警告**），全程不触碰物理硬件，覆盖设备扫描、BGR→RGB 与竖转横旋转、`dry_run` 禁使能电机、`swap_fingers`、力模型免读图加速、丢帧容错与断连中止、`res_force_gru / res_cnn_gru / res_multimodal_gru`（含 `current_state_only`）端到端闭环、YAML 配置与自动模型发现，以及 `DiagnosticRecorder`（`_diag.npz` + `_keyframes.png`）和汇总报告生成。

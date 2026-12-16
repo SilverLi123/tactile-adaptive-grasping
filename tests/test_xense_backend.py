@@ -16,18 +16,25 @@ import pytest
 import torch
 
 from tactile_grasping.control import (
+    OBJECT_PRESET_MAP,
     ClosedLoopGraspController,
     ControlConfig,
+    DiagnosticRecorder,
     ForceThresholdPolicy,
     LearnedPolicyAdapter,
+    RealHardwareProfile,
     SafetyConfig,
     XenseHardwareBackend,
     XenseHardwareConfig,
     append_trial_record,
     build_trial_record,
+    discover_policies,
     generate_real_eval_report,
+    load_hardware_profile,
     load_trial_records,
     preprocess_xense_rectify,
+    resolve_model_spec,
+    save_hardware_profile,
     save_sensor_check_figure,
     save_trial_plot,
     scan_available_grippers,
@@ -453,3 +460,89 @@ def test_real_eval_logging_plotting_and_summary_generation(tmp_path: Path) -> No
     assert "Total valid real trials: **2**" in md_text
     assert "`res_multimodal_gru`" in md_text
     assert "`paper_cup`" in md_text
+
+
+def test_hardware_profile_yaml_roundtrip_and_policy_discovery(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "real_hardware.yaml"
+    # Missing file falls back cleanly to defaults
+    default_prof = load_hardware_profile(cfg_path)
+    assert default_prof.side == "right"
+    assert default_prof.record_diagnostics is True
+
+    custom = RealHardwareProfile(
+        side="left",
+        left_sensor="OP000011",
+        right_sensor="OP000012",
+        swap_fingers=True,
+        record_diagnostics=False,
+        output_dir="outputs/custom_real",
+    )
+    save_hardware_profile(custom, cfg_path)
+    reloaded = load_hardware_profile(cfg_path)
+    assert reloaded == custom
+
+    # Auto-discovery of checkpoints + short-name resolution
+    runs_dir = tmp_path / "runs"
+    p_cfg = PolicyConfig(arch="res_multimodal_gru", history_len=4, horizon=4, current_state_only=True)
+    model = TactileGraspPolicy(p_cfg)
+    ckpt = runs_dir / "demo_mm" / "best.pt"
+    ckpt.parent.mkdir(parents=True)
+    torch.save({"policy_config": p_cfg.__dict__, "state_dict": model.state_dict()}, ckpt)
+
+    discovered = discover_policies(runs_dir=runs_dir, include_baselines=True)
+    names = [d.name for d in discovered]
+    assert "demo_mm" in names
+    assert "force_threshold" in names
+    mm_entry = next(d for d in discovered if d.name == "demo_mm")
+    assert mm_entry.uses_images and mm_entry.uses_force and mm_entry.current_state_only
+
+    resolved_ckpt, resolved_base, label = resolve_model_spec("demo_mm", runs_dir=runs_dir)
+    assert resolved_ckpt == ckpt and resolved_base is None and label == "demo_mm"
+    b_ckpt, b_key, b_label = resolve_model_spec("force_threshold", runs_dir=runs_dir)
+    assert b_ckpt is None and b_key == "force_threshold" and b_label == "force_threshold"
+    assert "paper_cup" in OBJECT_PRESET_MAP
+
+
+def test_diagnostic_recorder_saves_module3_compatible_npz_and_keyframes(tmp_path: Path) -> None:
+    _FakeXenseSensor.created_instances.clear()
+    taccap = _make_fake_taccap()
+    hw_cfg = XenseHardwareConfig(
+        side="right", left_sensor_id="L", right_sensor_id="R", read_tactile_images=True, dry_run=False
+    )
+    policy = ForceThresholdPolicy(horizon=4, name="force_threshold")
+    ctrl_cfg = ControlConfig(realtime=False, max_steps=6, calibration_frames=2)
+
+    recorder = DiagnosticRecorder(image_size=(32, 56))
+    with XenseHardwareBackend(hw_cfg, taccap_module=taccap, sensor_cls=_FakeXenseSensor) as backend:
+        ctrl = ClosedLoopGraspController(backend=backend, policy=policy, config=ctrl_cfg)
+        ctrl.reset()
+        ctrl.calibrate()
+        recorder.set_calibration(
+            ctrl.history.force_bias_left,
+            ctrl.history.force_bias_right,
+            ref_left=ctrl.history.ref_left,
+            ref_right=ctrl.history.ref_right,
+        )
+        for step in range(6):
+            # Ramp force on tick 2 to simulate contact onset and peak
+            if step == 2:
+                _FakeXenseSensor.created_instances[0].base_force[0] = 2.5
+            rec = ctrl.step_once()
+            assert ctrl.last_observation is not None
+            recorder.record_step(ctrl.last_observation, rec)
+
+    assert len(recorder) == 6
+    assert recorder.has_images
+
+    diag_npz = recorder.save_npz(tmp_path / "trial_diag.npz")
+    assert diag_npz.exists()
+    with np.load(diag_npz) as data:
+        assert data["tactile_left"].shape == (6, 32, 56, 3)
+        assert data["tactile_left"].dtype == np.uint8
+        assert data["ref_left"].shape == (32, 56, 3)
+        assert data["force_left"].shape == (6, 6)
+        assert data["force_left_raw"].shape == (6, 6)
+        assert data["raw_chunks"].shape == (6, 4)
+
+    kf_png = recorder.save_keyframes(tmp_path / "trial_keyframes.png", title="Mock Diagnostic")
+    assert kf_png is not None and kf_png.exists()

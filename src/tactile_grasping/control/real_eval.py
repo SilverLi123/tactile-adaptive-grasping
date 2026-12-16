@@ -12,11 +12,13 @@ from typing import Literal
 
 import matplotlib
 import numpy as np
+import torch
+import torch.nn.functional as F
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from tactile_grasping.control.closed_loop import ControlTrace
+from tactile_grasping.control.closed_loop import ControlStepRecord, ControlTrace
 from tactile_grasping.control.interfaces import GripperObservation
 
 RealOutcome = Literal["success", "damaged", "slipped", "failed", "aborted"]
@@ -45,6 +47,7 @@ class RealTrialRecord:
     dry_run: bool = False
     notes: str = ""
     trace_file: str | None = None
+    diagnostic_file: str | None = None
 
 
 def build_trial_record(
@@ -60,6 +63,7 @@ def build_trial_record(
     dry_run: bool = False,
     notes: str = "",
     trace_file: str | None = None,
+    diagnostic_file: str | None = None,
 ) -> RealTrialRecord:
     """Compute quantitative telemetry summary from a ``ControlTrace`` for logging."""
     arr = trace.to_arrays()
@@ -104,6 +108,7 @@ def build_trial_record(
         dry_run=dry_run,
         notes=notes,
         trace_file=trace_file,
+        diagnostic_file=diagnostic_file,
     )
 
 
@@ -305,3 +310,236 @@ def generate_real_eval_report(
     md_path = out / "real_eval_summary.md"
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return md_path, json_path
+
+
+def _resize_to_uint8(img: np.ndarray, target_hw: tuple[int, int]) -> np.ndarray:
+    """Resize RGB image to ``target_hw`` and return contiguous ``uint8`` ``(H, W, 3)``."""
+    arr = np.asarray(img, dtype=np.uint8)
+    if arr.shape[:2] == target_hw:
+        return np.ascontiguousarray(arr)
+    t = torch.from_numpy(arr.astype(np.float32)).permute(2, 0, 1).unsqueeze(0)
+    out = F.interpolate(t, size=target_hw, mode="bilinear", align_corners=False)
+    return np.ascontiguousarray(
+        out.squeeze(0).permute(1, 2, 0).clamp(0.0, 255.0).round().to(torch.uint8).numpy()
+    )
+
+
+class DiagnosticRecorder:
+    """Captures rich per-step real-hardware data for offline model failure analysis and replay.
+
+    Saved ``_diag.npz`` archives mirror Module 3's tactile format (``128x224`` uint8 bilateral
+    images, reference frames, raw + calibrated 6D forces, full multi-step ``raw_chunks``, and
+    safety flags) so any real grasp can be replayed offline across alternative checkpoints.
+    """
+
+    def __init__(self, image_size: tuple[int, int] = (128, 224)) -> None:
+        self.image_size = image_size
+        self.reset()
+
+    def reset(self) -> None:
+        self.force_bias_left = np.zeros(6, dtype=np.float32)
+        self.force_bias_right = np.zeros(6, dtype=np.float32)
+        self.ref_left: np.ndarray | None = None
+        self.ref_right: np.ndarray | None = None
+
+        self._steps: list[int] = []
+        self._timestamps: list[float] = []
+        self._states: list[str] = []
+        self._gripper_pos: list[float] = []
+        self._target_pos: list[float] = []
+        self._raw_delta_w: list[float] = []
+        self._applied_delta_w: list[float] = []
+        self._raw_chunks: list[np.ndarray] = []
+        self._contact_force: list[float] = []
+        self._inference_ms: list[float] = []
+        self._safety_flags: list[str] = []
+
+        self._force_left_raw: list[np.ndarray] = []
+        self._force_right_raw: list[np.ndarray] = []
+        self._force_left_cal: list[np.ndarray] = []
+        self._force_right_cal: list[np.ndarray] = []
+        self._tactile_left: list[np.ndarray] = []
+        self._tactile_right: list[np.ndarray] = []
+
+    def set_calibration(
+        self,
+        force_bias_left: np.ndarray,
+        force_bias_right: np.ndarray,
+        ref_left: np.ndarray | None = None,
+        ref_right: np.ndarray | None = None,
+    ) -> None:
+        """Record unloaded force zero-bias and reference tactile frames from calibration."""
+        self.force_bias_left = np.asarray(force_bias_left, dtype=np.float32).reshape(6).copy()
+        self.force_bias_right = np.asarray(force_bias_right, dtype=np.float32).reshape(6).copy()
+        self.ref_left = (
+            _resize_to_uint8(ref_left, self.image_size) if ref_left is not None else None
+        )
+        self.ref_right = (
+            _resize_to_uint8(ref_right, self.image_size) if ref_right is not None else None
+        )
+
+    def record_step(self, obs: GripperObservation, rec: ControlStepRecord) -> None:
+        """Append one synchronized tick of raw observations and controller decisions."""
+        self._steps.append(rec.step)
+        self._timestamps.append(rec.timestamp)
+        self._states.append(rec.state)
+        self._gripper_pos.append(rec.gripper_pos)
+        self._target_pos.append(rec.target_pos)
+        self._raw_delta_w.append(rec.raw_delta_w)
+        self._applied_delta_w.append(rec.applied_delta_w)
+        chunk = (
+            rec.raw_chunk
+            if rec.raw_chunk is not None
+            else np.array([rec.raw_delta_w], dtype=np.float32)
+        )
+        self._raw_chunks.append(np.asarray(chunk, dtype=np.float32).copy())
+        self._contact_force.append(rec.contact_force)
+        self._inference_ms.append(rec.inference_ms)
+        self._safety_flags.append(",".join(rec.safety_flags))
+
+        self._force_left_raw.append(obs.force_left.copy())
+        self._force_right_raw.append(obs.force_right.copy())
+        self._force_left_cal.append(rec.force_12d[:6].copy())
+        self._force_right_cal.append(rec.force_12d[6:].copy())
+
+        if obs.tactile_left is not None and obs.tactile_right is not None:
+            img_l = _resize_to_uint8(obs.tactile_left, self.image_size)
+            img_r = _resize_to_uint8(obs.tactile_right, self.image_size)
+            if self.ref_left is None or self.ref_right is None:
+                self.ref_left = img_l.copy()
+                self.ref_right = img_r.copy()
+            self._tactile_left.append(img_l)
+            self._tactile_right.append(img_r)
+
+    def __len__(self) -> int:
+        return len(self._steps)
+
+    @property
+    def has_images(self) -> bool:
+        return len(self._tactile_left) > 0 and len(self._tactile_left) == len(self._steps)
+
+    def save_npz(self, path: str | Path) -> Path:
+        """Persist full diagnostic telemetry (and optional uint8 tactile image streams)."""
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        n = len(self._steps)
+        payload: dict[str, np.ndarray] = {
+            "step": np.array(self._steps, dtype=np.int32),
+            "timestamp": np.array(self._timestamps, dtype=np.float64),
+            "states": np.array(self._states, dtype=str),
+            "gripper_pos": np.array(self._gripper_pos, dtype=np.float32),
+            "target_pos": np.array(self._target_pos, dtype=np.float32),
+            "raw_delta_w": np.array(self._raw_delta_w, dtype=np.float32),
+            "applied_delta_w": np.array(self._applied_delta_w, dtype=np.float32),
+            "raw_chunks": (
+                np.stack(self._raw_chunks, axis=0).astype(np.float32)
+                if n > 0
+                else np.zeros((0, 1), dtype=np.float32)
+            ),
+            "contact_force": np.array(self._contact_force, dtype=np.float32),
+            "inference_ms": np.array(self._inference_ms, dtype=np.float32),
+            "safety_flags": np.array(self._safety_flags, dtype=str),
+            "force_left_raw": (
+                np.stack(self._force_left_raw, axis=0).astype(np.float32)
+                if n > 0
+                else np.zeros((0, 6), dtype=np.float32)
+            ),
+            "force_right_raw": (
+                np.stack(self._force_right_raw, axis=0).astype(np.float32)
+                if n > 0
+                else np.zeros((0, 6), dtype=np.float32)
+            ),
+            "force_left": (
+                np.stack(self._force_left_cal, axis=0).astype(np.float32)
+                if n > 0
+                else np.zeros((0, 6), dtype=np.float32)
+            ),
+            "force_right": (
+                np.stack(self._force_right_cal, axis=0).astype(np.float32)
+                if n > 0
+                else np.zeros((0, 6), dtype=np.float32)
+            ),
+            "force_bias_left": self.force_bias_left,
+            "force_bias_right": self.force_bias_right,
+        }
+        if self.has_images:
+            payload["tactile_left"] = np.stack(self._tactile_left, axis=0)
+            payload["tactile_right"] = np.stack(self._tactile_right, axis=0)
+            if self.ref_left is not None and self.ref_right is not None:
+                payload["ref_left"] = self.ref_left
+                payload["ref_right"] = self.ref_right
+
+        np.savez(out, **payload)
+        return out
+
+    def save_keyframes(
+        self,
+        output_path: str | Path,
+        title: str = "",
+        contact_threshold: float = 0.30,
+    ) -> Path | None:
+        """Render a 4-keyframe visual strip (Start / Contact / Peak Force / End) when images exist."""
+        if not self.has_images or len(self._steps) == 0:
+            return None
+
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        forces = np.array(self._contact_force, dtype=np.float32)
+        n = len(forces)
+
+        onset_candidates = np.where(forces >= contact_threshold)[0]
+        idx_start = 0
+        idx_onset = int(onset_candidates[0]) if onset_candidates.size > 0 else min(n - 1, n // 3)
+        idx_peak = int(np.argmax(forces))
+        idx_end = n - 1
+        key_specs = [
+            ("Start", idx_start),
+            ("Contact Onset", idx_onset),
+            ("Peak Force", idx_peak),
+            ("End / Hold", idx_end),
+        ]
+
+        ref_l = (
+            self.ref_left.astype(np.float32)
+            if self.ref_left is not None
+            else self._tactile_left[0].astype(np.float32)
+        )
+        ref_r = (
+            self.ref_right.astype(np.float32)
+            if self.ref_right is not None
+            else self._tactile_right[0].astype(np.float32)
+        )
+
+        fig, axes = plt.subplots(3, 4, figsize=(14.0, 6.8))
+        row_labels = ["Left Tactile", "Right Tactile", "|Img - Ref| Diff (L|R)"]
+        for col, (label, idx) in enumerate(key_specs):
+            img_l = self._tactile_left[idx]
+            img_r = self._tactile_right[idx]
+            diff_l = np.mean(np.abs(img_l.astype(np.float32) - ref_l), axis=-1)
+            diff_r = np.mean(np.abs(img_r.astype(np.float32) - ref_r), axis=-1)
+            diff_concat = np.concatenate([diff_l, diff_r], axis=1)
+
+            axes[0, col].imshow(img_l)
+            axes[1, col].imshow(img_r)
+            axes[2, col].imshow(diff_concat, cmap="inferno", vmin=0.0, vmax=35.0)
+
+            flag_str = self._safety_flags[idx] or "ok"
+            axes[0, col].set_title(
+                f"{label} (step={self._steps[idx]})\n"
+                f"w={self._gripper_pos[idx]:.3f} |F|={self._contact_force[idx]:.2f}\n"
+                f"raw_dw={self._raw_delta_w[idx]:+.4f} app={self._applied_delta_w[idx]:+.4f} [{flag_str}]",
+                fontsize=8.2,
+            )
+            for row in range(3):
+                axes[row, col].set_xticks([])
+                axes[row, col].set_yticks([])
+
+        for row, rlabel in enumerate(row_labels):
+            axes[row, 0].set_ylabel(rlabel, fontsize=9)
+
+        if title:
+            fig.suptitle(title, fontsize=11)
+        fig.tight_layout()
+        fig.savefig(out, dpi=140)
+        plt.close(fig)
+        return out

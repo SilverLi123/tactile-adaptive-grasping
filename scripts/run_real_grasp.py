@@ -1,10 +1,15 @@
-"""Real-hardware Xense XTac-UMI G1 closed-loop generalization test runner.
+"""Lab-bench friendly runner for real Xense XTac-UMI G1 generalization tests.
 
-Progressive 4-level safety workflow for lab deployment:
-  1. --scan          : Zero-motion hardware discovery via xense.taccap.scan_grippers().
-  2. --check-sensors : Read-only sensor & orientation check (saves sensor_check.png, motor OFF).
-  3. --dry-run       : Live 30 Hz sensor + policy inference check (motor OFF, never commands).
-  4. Real trials     : 30 Hz closed-loop grasp -> lift/disturb hold -> smooth release -> log & report.
+Supports TWO effortless workflows:
+  1) Zero-argument interactive menu:
+       .venv/bin/python scripts/run_real_grasp.py
+  2) Concise subcommands (auto-reading configs/real_hardware.yaml):
+       .venv/bin/python scripts/run_real_grasp.py init
+       .venv/bin/python scripts/run_real_grasp.py scan
+       .venv/bin/python scripts/run_real_grasp.py check
+       .venv/bin/python scripts/run_real_grasp.py dry --model ms_h1_force_gru
+       .venv/bin/python scripts/run_real_grasp.py run --model ms_h1_force_gru --preset paper_cup
+       .venv/bin/python scripts/run_real_grasp.py report
 """
 
 from __future__ import annotations
@@ -13,30 +18,44 @@ import argparse
 import select
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from tactile_grasping.control import (
+    DEFAULT_CONFIG_PATH,
+    DEFAULT_RUNS_DIR,
+    OBJECT_PRESET_MAP,
+    OBJECT_PRESETS,
     BaseGraspPolicy,
     ClosedLoopGraspController,
     ControlConfig,
+    DiagnosticRecorder,
     ForceThresholdPolicy,
     LearnedPolicyAdapter,
+    ObjectPreset,
     OpenLoopClosePolicy,
+    RealHardwareProfile,
     RealOutcome,
     SafetyConfig,
     XenseHardwareBackend,
     XenseHardwareConfig,
     append_trial_record,
     build_trial_record,
+    discover_policies,
     generate_real_eval_report,
+    load_hardware_profile,
     load_trial_records,
+    resolve_model_spec,
+    save_hardware_profile,
     save_sensor_check_figure,
     save_trial_plot,
     scan_available_grippers,
 )
 
 
-def _parse_sensor_id(raw: str) -> str | int:
+def _parse_sensor_id(raw: str | int) -> str | int:
+    if isinstance(raw, int):
+        return raw
     text = raw.strip()
     return int(text) if text.isdigit() else text
 
@@ -53,6 +72,19 @@ def _stdin_enter_pressed() -> bool:
     return False
 
 
+def _prompt_default(prompt: str, default: str) -> str:
+    ans = input(f"{prompt} [{default}]: ").strip()
+    return ans if ans else default
+
+
+def _prompt_yes_no(prompt: str, default: bool = True) -> bool:
+    hint = "Y/n" if default else "y/N"
+    ans = input(f"{prompt} [{hint}]: ").strip().lower()
+    if not ans:
+        return default
+    return ans in ("y", "yes", "1", "true")
+
+
 def _prompt_outcome() -> tuple[RealOutcome, str]:
     mapping: dict[str, RealOutcome] = {
         "s": "success",
@@ -67,252 +99,114 @@ def _prompt_outcome() -> tuple[RealOutcome, str]:
         "aborted": "aborted",
     }
     while True:
-        raw = input("  Outcome [s=success / d=damaged / l=slipped / f=failed / a=aborted]: ").strip().lower()
+        raw = input(
+            "  结果记录 [s=成功 / d=捏碎压坏 / l=滑落 / f=未抓起 / a=中止]: "
+        ).strip().lower()
         if raw in mapping:
-            notes = input("  Optional notes (press ENTER to skip): ").strip()
+            notes = input("  备注现象（如未刹停/过冲/滑移，直接回车跳过）: ").strip()
             return mapping[raw], notes
-        print("  Invalid choice. Please enter s, d, l, f, or a.")
+        print("  输入无效，请输入 s / d / l / f / a。")
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Real-hardware Xense XTac-UMI G1 adaptive grasping & generalization runner."
-    )
+def _instantiate_policy(
+    model_spec: str,
+    profile: RealHardwareProfile,
+    runs_dir: Path = DEFAULT_RUNS_DIR,
+    custom_name: str | None = None,
+) -> tuple[BaseGraspPolicy, str, str | None]:
+    ckpt_path, baseline_key, auto_name = resolve_model_spec(model_spec, runs_dir=runs_dir)
+    label = custom_name or auto_name
 
-    # Diagnostic / offline modes
-    parser.add_argument(
-        "--scan",
-        action="store_true",
-        help="Scan connected XTac-UMI G1 grippers (zero motion) and exit.",
-    )
-    parser.add_argument(
-        "--check-sensors",
-        action="store_true",
-        help="Read 30 frames from sensors (motor OFF), print diagnostics, save sensor_check.png.",
-    )
-    parser.add_argument(
-        "--summarize-only",
-        type=Path,
-        default=None,
-        help="Regenerate real_eval_summary.md/.json from an existing JSONL log without hardware.",
-    )
-
-    # Hardware connection options
-    parser.add_argument("--side", choices=("left", "right"), default="right", help="Gripper side.")
-    parser.add_argument(
-        "--mcu-device",
-        type=str,
-        default=None,
-        help="Explicit serial device path (e.g. /dev/ttyUSB0). Auto-discovered if omitted.",
-    )
-    parser.add_argument(
-        "--left-sensor",
-        type=str,
-        default="0",
-        help="Left fingertip Xense sensor SN (e.g. OP000064) or camera index.",
-    )
-    parser.add_argument(
-        "--right-sensor",
-        type=str,
-        default="1",
-        help="Right fingertip Xense sensor SN or camera index.",
-    )
-    parser.add_argument(
-        "--swap-fingers",
-        action="store_true",
-        help="Swap left and right tactile sensor IDs if USB indices are inverted.",
-    )
-    parser.add_argument(
-        "--image-rotate",
-        choices=("auto_ccw90", "auto_cw90", "none", "cw90", "ccw90", "180"),
-        default="auto_ccw90",
-        help="Rotation aligning xensesdk Rectify frames with TacVerse landscape (400x700) training data.",
-    )
-    parser.add_argument(
-        "--no-bgr-to-rgb",
-        action="store_true",
-        help="Disable BGR->RGB channel conversion (keep enabled for standard xensesdk Rectify).",
-    )
-    parser.add_argument(
-        "--sensor-only",
-        action="store_true",
-        help="Connect only tactile sensors without opening FollowerGripper (useful with --check-sensors/--dry-run).",
-    )
-
-    # Policy options
-    parser.add_argument(
-        "--checkpoint",
-        type=Path,
-        default=None,
-        help="Path to a trained policy checkpoint (best.pt). Supports all 7 architectures.",
-    )
-    parser.add_argument(
-        "--baseline",
-        choices=("force_threshold", "open_loop_blind"),
-        default=None,
-        help="Run a built-in rule-based baseline instead of a learned checkpoint.",
-    )
-    parser.add_argument(
-        "--policy-name",
-        type=str,
-        default=None,
-        help="Custom label for this policy in logs and reports.",
-    )
-    parser.add_argument("--device", type=str, default="auto", help="Torch device (auto/cpu/cuda).")
-    parser.add_argument(
-        "--force-scale",
-        type=float,
-        default=1.0,
-        help="Optional linear multiplier on 12D force input (1.0 on real Xense sensors).",
-    )
-
-    # Experiment & closed-loop parameters
-    parser.add_argument(
-        "--object-name",
-        type=str,
-        default="unseen_object",
-        help="Object name logged for generalization analysis (e.g. raw_egg, paper_cup, sponge).",
-    )
-    parser.add_argument(
-        "--object-category",
-        type=str,
-        default="unseen",
-        help="Object category (e.g. seen_egg, unseen_fragile, unseen_soft, unseen_rigid).",
-    )
-    parser.add_argument("--trials", type=int, default=5, help="Number of grasp trials to execute.")
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Run live 30 Hz sensor + policy inference loop WITHOUT enabling motor or moving gripper.",
-    )
-    parser.add_argument("--hz", type=float, default=30.0, help="Closed-loop control frequency (Hz).")
-    parser.add_argument(
-        "--initial-open",
-        type=float,
-        default=0.85,
-        help="Normalized open aperture [0..1] used for calibration and release.",
-    )
-    parser.add_argument(
-        "--calibration-frames",
-        type=int,
-        default=10,
-        help="Idle unloaded frames used to estimate force zero-bias and tactile reference image.",
-    )
-    parser.add_argument(
-        "--grasp-seconds",
-        type=float,
-        default=4.0,
-        help="Max duration (s) for approach + contact braking before entering hold phase.",
-    )
-    parser.add_argument(
-        "--hold-seconds",
-        type=float,
-        default=3.0,
-        help="Closed-loop hold duration (s) for lifting/disturbance slip check (or press ENTER early).",
-    )
-    parser.add_argument(
-        "--approach-mode",
-        choices=("pre_contact_assist", "policy_only"),
-        default="pre_contact_assist",
-        help="Whether to gently close until initial contact (>=0.15) before handing over to policy.",
-    )
-    parser.add_argument(
-        "--approach-step",
-        type=float,
-        default=0.006,
-        help="Normalized closing step per 30 Hz tick during pre_contact_assist.",
-    )
-    parser.add_argument(
-        "--action-mode",
-        choices=("first_step", "temporal_ensemble"),
-        default="first_step",
-        help="How multi-step policy action chunks are aggregated.",
-    )
-    parser.add_argument(
-        "--anchor-mode",
-        choices=("commanded", "measured"),
-        default="commanded",
-        help="Anchor mode for relative delta_w (commanded recommended for ImpedanceController).",
-    )
-
-    # Hardware safety limits (ON by default on real hardware!)
-    parser.add_argument("--pos-min", type=float, default=0.02, help="Min safe aperture [0..1].")
-    parser.add_argument("--pos-max", type=float, default=0.98, help="Max safe aperture [0..1].")
-    parser.add_argument(
-        "--max-close-step",
-        type=float,
-        default=0.015,
-        help="Max normalized closing increment per tick (safety velocity cap).",
-    )
-    parser.add_argument(
-        "--max-open-step",
-        type=float,
-        default=0.020,
-        help="Max normalized opening increment per tick.",
-    )
-    parser.add_argument(
-        "--soft-force-limit",
-        type=float,
-        default=4.0,
-        help="Contact force threshold blocking further closing when force guard is enabled.",
-    )
-    parser.add_argument(
-        "--hard-force-limit",
-        type=float,
-        default=6.0,
-        help="Contact force threshold triggering active opening relief when force guard is enabled.",
-    )
-    parser.add_argument(
-        "--no-force-guard",
-        action="store_true",
-        help="Disable software over-force guard (NOT recommended on fragile objects; firmware limits still apply).",
-    )
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=Path("outputs") / "real_eval",
-        help="Directory for JSONL logs, per-trial .npz traces, plots, and summary reports.",
-    )
-    return parser.parse_args()
-
-
-def _load_policy(args: argparse.Namespace) -> tuple[BaseGraspPolicy, str, str | None]:
-    if args.checkpoint is not None:
+    if ckpt_path is not None:
         adapter = LearnedPolicyAdapter.from_checkpoint(
-            checkpoint_path=args.checkpoint,
-            device=args.device,
-            name=args.policy_name,
-            force_scale=args.force_scale,
+            checkpoint_path=ckpt_path,
+            device=profile.device,
+            name=label,
+            force_scale=profile.force_scale,
         )
-        return adapter, adapter.policy.config.arch, str(args.checkpoint)
+        return adapter, adapter.policy.config.arch, str(ckpt_path)
 
-    if args.baseline == "force_threshold":
-        pol = ForceThresholdPolicy(name=args.policy_name or "force_threshold")
-        return pol, "rule_force_threshold", None
-
-    if args.baseline == "open_loop_blind":
-        pol = OpenLoopClosePolicy(
-            target_pos=0.25, close_step=0.008, name=args.policy_name or "open_loop_blind"
+    if baseline_key == "force_threshold":
+        return ForceThresholdPolicy(name=label), "rule_force_threshold", None
+    if baseline_key == "open_loop_blind":
+        return (
+            OpenLoopClosePolicy(target_pos=0.25, close_step=0.008, name=label),
+            "rule_open_loop",
+            None,
         )
-        return pol, "rule_open_loop", None
-
-    raise SystemExit("Please specify either --checkpoint <best.pt> or --baseline <name>.")
+    raise ValueError(f"Unsupported model spec: {model_spec}")
 
 
-def _run_sensor_check(args: argparse.Namespace) -> None:
-    hw_cfg = XenseHardwareConfig(
-        side=args.side,
-        mcu_device=args.mcu_device,
-        left_sensor_id=_parse_sensor_id(args.left_sensor),
-        right_sensor_id=_parse_sensor_id(args.right_sensor),
-        read_tactile_images=True,
-        swap_fingers=args.swap_fingers,
-        bgr_to_rgb=not args.no_bgr_to_rgb,
-        image_rotate=args.image_rotate,
-        dry_run=True,
-        sensor_only=args.sensor_only,
+def _cmd_scan() -> None:
+    found = scan_available_grippers()
+    if not found:
+        print("未检测到连接的 XTac-UMI G1 夹爪。")
+        return
+    print(f"检测到 {len(found)} 台夹爪设备：")
+    for idx, item in enumerate(found, 1):
+        print(
+            f"  [{idx}] side={item['side']:5s} | role={item['role']:12s} | "
+            f"sn={item['firmware_sn']} | device={item['mcu_device']}"
+        )
+
+
+def _cmd_init_config(config_path: Path) -> RealHardwareProfile:
+    current = load_hardware_profile(config_path)
+    print(f"\n=== 硬件配置向导 ({config_path}) ===")
+    try:
+        _cmd_scan()
+    except Exception as exc:
+        print(f"（未检测到 xense.taccap 或无设备在线，将直接手动配置：{exc}）")
+
+    side = _prompt_default("夹爪侧 (right/left)", current.side).lower()
+    if side not in ("left", "right"):
+        side = current.side
+    mcu_raw = _prompt_default(
+        "串口路径（留空 auto 自动扫描）", current.mcu_device or "auto"
     )
-    print("Running read-only sensor check (motor OFF)...")
+    mcu_device = None if mcu_raw.lower() in ("", "auto", "none") else mcu_raw
+    left_s = _parse_sensor_id(_prompt_default("左指传感器 SN 或编号", str(current.left_sensor)))
+    right_s = _parse_sensor_id(_prompt_default("右指传感器 SN 或编号", str(current.right_sensor)))
+    swap = _prompt_yes_no("是否互换左右指传感器？", default=current.swap_fingers)
+    rot = _prompt_default(
+        "触觉图旋转对齐 (auto_ccw90 / auto_cw90 / none / 180)", current.image_rotate
+    )
+    rec_diag = _prompt_yes_no(
+        "实验时默认同步采集完整诊断数据（图像+多步预测+关键帧图）？",
+        default=current.record_diagnostics,
+    )
+    out_dir = _prompt_default("默认实验输出目录", current.output_dir)
+
+    updated = replace(
+        current,
+        side=side,  # type: ignore[arg-type]
+        mcu_device=mcu_device,
+        left_sensor=left_s,
+        right_sensor=right_s,
+        swap_fingers=swap,
+        image_rotate=rot,  # type: ignore[arg-type]
+        record_diagnostics=rec_diag,
+        output_dir=out_dir,
+    )
+    saved = save_hardware_profile(updated, config_path)
+    print(f"已保存硬件配置至: {saved}")
+    return updated
+
+
+def _cmd_check_sensors(profile: RealHardwareProfile, sensor_only: bool = False) -> None:
+    hw_cfg = XenseHardwareConfig(
+        side=profile.side,
+        mcu_device=profile.mcu_device,
+        left_sensor_id=_parse_sensor_id(profile.left_sensor),
+        right_sensor_id=_parse_sensor_id(profile.right_sensor),
+        read_tactile_images=True,
+        swap_fingers=profile.swap_fingers,
+        bgr_to_rgb=profile.bgr_to_rgb,
+        image_rotate=profile.image_rotate,
+        dry_run=True,
+        sensor_only=sensor_only,
+    )
+    print("\n正在进行只读传感器核验（电机不上电）...")
     with XenseHardwareBackend(hw_cfg) as backend:
         t0 = time.monotonic()
         last_obs = None
@@ -320,221 +214,586 @@ def _run_sensor_check(args: argparse.Namespace) -> None:
             obs = backend.get_observation()
             last_obs = obs
             if idx % 10 == 0 or idx == 29:
-                shape_l = obs.tactile_left.shape if obs.tactile_left is not None else None
-                shape_r = obs.tactile_right.shape if obs.tactile_right is not None else None
+                sl = obs.tactile_left.shape if obs.tactile_left is not None else None
+                sr = obs.tactile_right.shape if obs.tactile_right is not None else None
                 print(
-                    f"  [frame {idx + 1:2d}/30] w={obs.gripper_pos:.3f} | "
+                    f"  [帧 {idx + 1:2d}/30] w={obs.gripper_pos:.3f} | "
                     f"|F_L|={obs.left_force_mag:.3f} |F_R|={obs.right_force_mag:.3f} | "
-                    f"img_L={shape_l} img_R={shape_r}"
+                    f"img_L={sl} img_R={sr}"
                 )
-            time.sleep(1.0 / args.hz)
+            time.sleep(1.0 / profile.control_hz)
         elapsed = max(time.monotonic() - t0, 1e-6)
-        print(f"Observed loop rate: {30.0 / elapsed:.1f} Hz")
+        print(f"实测采集帧率: {30.0 / elapsed:.1f} Hz")
         if last_obs is not None:
-            fig_path = save_sensor_check_figure(last_obs, args.output_dir / "sensor_check.png")
-            print(f"Saved visual orientation & force diagnostic to: {fig_path}")
-            print("Verify left/right images are landscape (H < W) and match finger sides before grasping.")
+            fig_path = save_sensor_check_figure(
+                last_obs, Path(profile.output_dir) / "preflight" / "sensor_check.png"
+            )
+            print(f"已保存图像朝向与受力核验图: {fig_path}")
+            print("请确认左右图均为横屏 (H < W) 且与物理左右指一致（否则修改 swap_fingers / image_rotate）。")
 
 
-def main() -> None:
-    args = parse_args()
-
-    if args.summarize_only is not None:
-        records = load_trial_records(args.summarize_only)
-        md_path, json_path = generate_real_eval_report(records, args.output_dir)
-        print(f"Regenerated summary from {len(records)} records:\n  - {md_path}\n  - {json_path}")
+def _cmd_report(output_dir: Path, log_path: Path | None = None) -> None:
+    jsonl = log_path or (output_dir / "real_eval_log.jsonl")
+    records = load_trial_records(jsonl)
+    if not records:
+        print(f"未在 {jsonl} 找到有效实验记录。")
         return
+    md_path, json_path = generate_real_eval_report(records, output_dir)
+    print(f"\n已刷新汇总报告：\n  - {md_path}\n  - {json_path}\n")
+    print(md_path.read_text(encoding="utf-8"))
 
-    if args.scan:
-        found = scan_available_grippers()
-        if not found:
-            print("No XTac-UMI G1 grippers detected.")
-        else:
-            print(f"Detected {len(found)} gripper(s):")
-            for item in found:
-                print(
-                    f"  side={item['side']:5s} | role={item['role']:15s} | "
-                    f"sn={item['firmware_sn']} | device={item['mcu_device']}"
-                )
-        return
 
-    if args.check_sensors:
-        _run_sensor_check(args)
-        return
+def _execute_trial_batch(
+    *,
+    backend: XenseHardwareBackend,
+    policy: BaseGraspPolicy,
+    policy_arch: str,
+    ckpt_str: str | None,
+    object_name: str,
+    object_category: str,
+    trials: int,
+    profile: RealHardwareProfile,
+    safety_cfg: SafetyConfig,
+    dry_run: bool,
+    record_diagnostics: bool,
+) -> None:
+    output_dir = Path(profile.output_dir)
+    jsonl_path = output_dir / "real_eval_log.jsonl"
+    grasp_steps = max(1, int(round(profile.grasp_seconds * profile.control_hz)))
+    hold_steps = max(1, int(round(profile.hold_seconds * profile.control_hz)))
+    period = 1.0 / profile.control_hz
 
-    policy, policy_arch, ckpt_str = _load_policy(args)
-    needs_images = policy.uses_tactile_images
-    hw_cfg = XenseHardwareConfig(
-        side=args.side,
-        mcu_device=args.mcu_device,
-        left_sensor_id=_parse_sensor_id(args.left_sensor),
-        right_sensor_id=_parse_sensor_id(args.right_sensor),
-        read_tactile_images=needs_images,
-        swap_fingers=args.swap_fingers,
-        bgr_to_rgb=not args.no_bgr_to_rgb,
-        image_rotate=args.image_rotate,
-        dry_run=args.dry_run,
-        sensor_only=args.sensor_only,
-        open_on_close=not args.dry_run,
-        open_on_close_target=args.initial_open,
-    )
-
-    safety_cfg = SafetyConfig(
-        pos_min=args.pos_min,
-        pos_max=args.pos_max,
-        max_close_step=args.max_close_step,
-        max_open_step=args.max_open_step,
-        anchor_mode=args.anchor_mode,
-        enable_force_guard=not args.no_force_guard,
-        soft_force_limit=args.soft_force_limit,
-        hard_force_limit=args.hard_force_limit,
-    )
-    grasp_steps = max(1, int(round(args.grasp_seconds * args.hz)))
-    hold_steps = max(1, int(round(args.hold_seconds * args.hz)))
     ctrl_cfg = ControlConfig(
-        control_hz=args.hz,
+        control_hz=profile.control_hz,
         realtime=True,
         max_steps=grasp_steps,
-        calibration_frames=args.calibration_frames,
-        action_mode=args.action_mode,
+        calibration_frames=profile.calibration_frames,
+        action_mode=profile.action_mode,  # type: ignore[arg-type]
         safety=safety_cfg,
-        approach_mode=args.approach_mode,
-        approach_close_step=args.approach_step,
+        approach_mode=profile.approach_mode,  # type: ignore[arg-type]
+        approach_close_step=profile.approach_step,
         stop_when_settled=True,
     )
+    controller = ClosedLoopGraspController(backend=backend, policy=policy, config=ctrl_cfg)
+    recorder = DiagnosticRecorder(image_size=ctrl_cfg.image_size) if record_diagnostics else None
 
     print(
-        f"\nPolicy: {policy.name} (arch={policy_arch}, H={policy.history_len}, "
-        f"horizon={policy.horizon}, images={needs_images})"
+        f"\n>>> 当前策略: {policy.name} ({policy_arch}, H={policy.history_len}, horizon={policy.horizon}) | "
+        f"物体: {object_name} ({object_category}) | "
+        f"护栏: {'ON' if safety_cfg.enable_force_guard else 'OFF'} "
+        f"({safety_cfg.soft_force_limit}/{safety_cfg.hard_force_limit}) | "
+        f"诊断采集: {'ON' if record_diagnostics else 'OFF'}"
     )
-    print(
-        f"Mode: {'DRY-RUN (motor OFF)' if args.dry_run else 'REAL HARDWARE (motor ON)'} | "
-        f"Object: {args.object_name} ({args.object_category}) | "
-        f"Force guard: {'ON' if safety_cfg.enable_force_guard else 'OFF'}"
-    )
-    if not args.dry_run:
-        confirm = input("Confirm hardware workspace is clear and press ENTER to enable motor ('q' to abort): ")
-        if confirm.strip().lower() == "q":
-            print("Aborted before enabling motor.")
-            return
 
-    jsonl_path = args.output_dir / "real_eval_log.jsonl"
-    period = 1.0 / args.hz
+    for trial_idx in range(1, trials + 1):
+        trial_id = (
+            f"{policy.name}_{object_name}_t{trial_idx:02d}_{int(time.time())}"
+        ).replace("/", "_").replace(" ", "_")
+        print(f"\n=== 第 {trial_idx}/{trials} 轮 ({trial_id}) ===")
 
-    with XenseHardwareBackend(hw_cfg) as backend:
-        controller = ClosedLoopGraspController(backend=backend, policy=policy, config=ctrl_cfg)
+        if not dry_run:
+            backend.move_smooth(profile.initial_open, duration_s=0.8, hz=profile.control_hz)
+        ready = input("  保持夹爪空载，按 ENTER 开始标定（输入 q 结束本组）: ")
+        if ready.strip().lower() == "q":
+            break
 
-        for trial_idx in range(1, args.trials + 1):
-            trial_id = (
-                f"{policy.name}_{args.object_name}_t{trial_idx:02d}_{int(time.time())}"
-            ).replace("/", "_").replace(" ", "_")
-            print(f"\n=== Trial {trial_idx}/{args.trials} ({trial_id}) ===")
-
-            # 1. Open gripper smoothly for unloaded calibration
-            if not args.dry_run:
-                backend.move_smooth(args.initial_open, duration_s=0.8, hz=args.hz)
-            ready = input("  Keep fingers unloaded, press ENTER to calibrate ('q' to stop session): ")
-            if ready.strip().lower() == "q":
-                break
-
-            controller.reset()
-            controller.calibrate()
-            print(
-                f"  Calibrated bias |F_L|={float((controller.history.force_bias_left[:3] ** 2).sum() ** 0.5):.3f}, "
-                f"|F_R|={float((controller.history.force_bias_right[:3] ** 2).sum() ** 0.5):.3f}"
+        controller.reset()
+        controller.calibrate()
+        if recorder is not None:
+            recorder.reset()
+            recorder.set_calibration(
+                controller.history.force_bias_left,
+                controller.history.force_bias_right,
+                ref_left=controller.history.ref_left,
+                ref_right=controller.history.ref_right,
             )
 
-            # 2. Place object and start 30 Hz closed-loop grasp
-            go = input("  Place object between fingertips and press ENTER to start closed-loop grasp: ")
-            if go.strip().lower() == "q":
-                break
+        print(
+            f"  零偏标定完成: |bias_L|={float((controller.history.force_bias_left[:3] ** 2).sum() ** 0.5):.3f}, "
+            f"|bias_R|={float((controller.history.force_bias_right[:3] ** 2).sum() ** 0.5):.3f}"
+        )
 
-            aborted = False
-            try:
-                t_loop = time.monotonic()
-                for tick in range(grasp_steps):
-                    rec = controller.step_once()
-                    if tick % 10 == 0 or controller.is_settled:
-                        print(
-                            f"    [grasp {tick:3d}] state={rec.state:11s} w={rec.gripper_pos:.3f}->"
-                            f"{rec.target_pos:.3f} dw={rec.applied_delta_w:+.4f} "
-                            f"|F|={rec.contact_force:.2f} infer={rec.inference_ms:.1f}ms "
-                            f"flags={rec.safety_flags}"
-                        )
-                    if controller.is_settled:
-                        print("  -> Grasp settled (HOLDING). Lift/disturb object now (press ENTER early to release).")
-                        break
-                    rem = (t_loop + (tick + 1) * period) - time.monotonic()
-                    if rem > 0.0:
-                        time.sleep(rem)
+        go = input("  放入物体后按 ENTER 启动 30Hz 闭环抓取（q 跳过）: ")
+        if go.strip().lower() == "q":
+            break
 
-                # 3. Continue 30 Hz closed-loop during lift / slip test
-                t_hold = time.monotonic()
-                for htick in range(hold_steps):
-                    if _stdin_enter_pressed():
-                        break
-                    rec = controller.step_once()
-                    if htick % 15 == 0:
-                        print(
-                            f"    [hold  {htick:3d}] w={rec.gripper_pos:.3f}->{rec.target_pos:.3f} "
-                            f"|F|={rec.contact_force:.2f} flags={rec.safety_flags}"
-                        )
-                    rem = (t_hold + (htick + 1) * period) - time.monotonic()
-                    if rem > 0.0:
-                        time.sleep(rem)
+        aborted = False
+        try:
+            t_loop = time.monotonic()
+            for tick in range(grasp_steps):
+                rec = controller.step_once()
+                if recorder is not None and controller.last_observation is not None:
+                    recorder.record_step(controller.last_observation, rec)
+                if tick % 10 == 0 or controller.is_settled:
+                    print(
+                        f"    [grasp {tick:3d}] {rec.state:11s} w={rec.gripper_pos:.3f}->"
+                        f"{rec.target_pos:.3f} raw_dw={rec.raw_delta_w:+.4f} "
+                        f"app_dw={rec.applied_delta_w:+.4f} |F|={rec.contact_force:.2f} "
+                        f"({rec.inference_ms:.1f}ms) {rec.safety_flags or ''}"
+                    )
+                if controller.is_settled:
+                    print("  -> 已进入稳态 HOLDING！请提起/轻拉物体测抗滑（提前结束请按 ENTER）...")
+                    break
+                rem = (t_loop + (tick + 1) * period) - time.monotonic()
+                if rem > 0.0:
+                    time.sleep(rem)
 
-                controller.trace.final_state = "COMPLETED"
-            except KeyboardInterrupt:
-                print("\n  [!] Interrupted by user — releasing gripper safely.")
-                controller.trace.final_state = "ABORTED"
-                aborted = True
-            finally:
-                if not args.dry_run:
-                    backend.move_smooth(args.initial_open, duration_s=0.8, hz=args.hz)
+            t_hold = time.monotonic()
+            for htick in range(hold_steps):
+                if _stdin_enter_pressed():
+                    break
+                rec = controller.step_once()
+                if recorder is not None and controller.last_observation is not None:
+                    recorder.record_step(controller.last_observation, rec)
+                if htick % 15 == 0:
+                    print(
+                        f"    [hold  {htick:3d}] w={rec.gripper_pos:.3f}->{rec.target_pos:.3f} "
+                        f"|F|={rec.contact_force:.2f} {rec.safety_flags or ''}"
+                    )
+                rem = (t_hold + (htick + 1) * period) - time.monotonic()
+                if rem > 0.0:
+                    time.sleep(rem)
 
-            # 4. Save trace, plot, and outcome record
-            trace_path = controller.trace.save_npz(args.output_dir / "traces" / f"{trial_id}.npz")
-            plot_path = save_trial_plot(
-                controller.trace,
-                args.output_dir / "plots" / f"{trial_id}.png",
-                title=f"{policy.name} on {args.object_name} ({'dry-run' if args.dry_run else 'real'})",
-                control_hz=args.hz,
-                soft_force_limit=safety_cfg.soft_force_limit if safety_cfg.enable_force_guard else None,
-                hard_force_limit=safety_cfg.hard_force_limit if safety_cfg.enable_force_guard else None,
+            controller.trace.final_state = "COMPLETED"
+        except KeyboardInterrupt:
+            print("\n  [!] 捕获中断，立即安全释爪。")
+            controller.trace.final_state = "ABORTED"
+            aborted = True
+        finally:
+            if not dry_run:
+                backend.move_smooth(profile.initial_open, duration_s=0.8, hz=profile.control_hz)
+
+        trace_path = controller.trace.save_npz(output_dir / "traces" / f"{trial_id}.npz")
+        plot_path = save_trial_plot(
+            controller.trace,
+            output_dir / "plots" / f"{trial_id}.png",
+            title=f"{policy.name} on {object_name} ({'dry-run' if dry_run else 'real'})",
+            control_hz=profile.control_hz,
+            soft_force_limit=safety_cfg.soft_force_limit if safety_cfg.enable_force_guard else None,
+            hard_force_limit=safety_cfg.hard_force_limit if safety_cfg.enable_force_guard else None,
+        )
+
+        diag_path_str: str | None = None
+        if recorder is not None and len(recorder) > 0:
+            diag_npz = recorder.save_npz(output_dir / "diagnostics" / f"{trial_id}_diag.npz")
+            diag_path_str = str(diag_npz)
+            kf_png = recorder.save_keyframes(
+                output_dir / "diagnostics" / f"{trial_id}_keyframes.png",
+                title=f"Diagnostic Keyframes: {policy.name} on {object_name}",
             )
+            kf_msg = f" | keyframes -> {kf_png.name}" if kf_png is not None else ""
+            print(f"  诊断数据已保存 -> {diag_npz}{kf_msg}")
 
-            if aborted:
-                outcome: RealOutcome = "aborted"
-                notes = "user_interrupt"
-            elif args.dry_run:
-                outcome = "success"
-                notes = "dry_run"
-            else:
-                outcome, notes = _prompt_outcome()
+        if aborted:
+            outcome: RealOutcome = "aborted"
+            notes = "user_interrupt"
+        elif dry_run:
+            outcome = "success"
+            notes = "dry_run"
+        else:
+            outcome, notes = _prompt_outcome()
 
-            record = build_trial_record(
-                trial_id=trial_id,
-                policy_name=policy.name,
-                policy_arch=policy_arch,
-                checkpoint_path=ckpt_str,
-                object_name=args.object_name,
-                object_category=args.object_category,
-                outcome=outcome,
-                trace=controller.trace,
-                dry_run=args.dry_run,
-                notes=notes,
-                trace_file=str(trace_path),
-            )
-            append_trial_record(jsonl_path, record)
-            print(
-                f"  Saved trial log -> {jsonl_path} | plot -> {plot_path} | "
-                f"peak_F={record.peak_force_n:.2f} infer={record.mean_infer_ms:.2f}ms"
-            )
+        record = build_trial_record(
+            trial_id=trial_id,
+            policy_name=policy.name,
+            policy_arch=policy_arch,
+            checkpoint_path=ckpt_str,
+            object_name=object_name,
+            object_category=object_category,
+            outcome=outcome,
+            trace=controller.trace,
+            dry_run=dry_run,
+            notes=notes,
+            trace_file=str(trace_path),
+            diagnostic_file=diag_path_str,
+        )
+        append_trial_record(jsonl_path, record)
+        print(
+            f"  已记录: outcome={outcome} | peak_F={record.peak_force_n:.2f} | "
+            f"infer={record.mean_infer_ms:.2f}ms | plot -> {plot_path.name}"
+        )
 
     all_records = load_trial_records(jsonl_path)
     if all_records:
-        md_path, json_path = generate_real_eval_report(all_records, args.output_dir)
-        print(f"\nUpdated summary report:\n  - {md_path}\n  - {json_path}")
+        md_path, _ = generate_real_eval_report(all_records, output_dir)
+        print(f"  实时汇总表已更新: {md_path}")
+
+
+def _select_policy_interactive(
+    profile: RealHardwareProfile,
+    runs_dir: Path = DEFAULT_RUNS_DIR,
+) -> tuple[BaseGraspPolicy, str, str | None] | None:
+    candidates = discover_policies(runs_dir=runs_dir, include_baselines=True)
+    print("\n请选择要测试的策略：")
+    for idx, item in enumerate(candidates, 1):
+        print(f"  [{idx:2d}] {item.name:24s} ({item.summary_tag})")
+    print("  [ c] 手动输入自定义权重路径")
+    print("  [ 0] 返回上一级")
+
+    while True:
+        choice = input("请输入编号: ").strip().lower()
+        if choice == "0":
+            return None
+        if choice == "c":
+            raw_path = input("请输入 best.pt 路径: ").strip()
+            try:
+                return _instantiate_policy(raw_path, profile, runs_dir=runs_dir)
+            except Exception as exc:
+                print(f"加载失败: {exc}")
+                continue
+        if choice.isdigit():
+            i = int(choice) - 1
+            if 0 <= i < len(candidates):
+                chosen = candidates[i]
+                spec = str(chosen.checkpoint_path) if chosen.checkpoint_path else str(chosen.baseline_key)
+                return _instantiate_policy(spec, profile, runs_dir=runs_dir, custom_name=chosen.name)
+        print("编号无效，请重新输入。")
+
+
+def _select_object_interactive(profile: RealHardwareProfile) -> ObjectPreset | None:
+    print("\n请选择测试物体（自动匹配推荐安全力护栏）：")
+    for idx, preset in enumerate(OBJECT_PRESETS, 1):
+        print(
+            f"  [{idx}] {preset.display_name:26s} "
+            f"[{preset.category:14s}] 护栏={preset.soft_force_limit:.1f}/{preset.hard_force_limit:.1f}"
+        )
+    print("  [c] 自定义物体名称与力护栏")
+    print("  [0] 返回上一级")
+
+    while True:
+        choice = input("请输入编号: ").strip().lower()
+        if choice == "0":
+            return None
+        if choice == "c":
+            name = _prompt_default("物体英文短名（如 ceramic_mug）", "custom_object")
+            cat = _prompt_default("物体类别（unseen_rigid/unseen_soft/unseen_fragile）", "unseen")
+            soft = float(_prompt_default("软过力阻断阈值", str(profile.soft_force_limit)))
+            hard = float(_prompt_default("硬过力回退阈值", str(max(soft + 1.0, profile.hard_force_limit))))
+            return ObjectPreset(name, name, cat, soft, hard, profile.max_close_step)
+        if choice.isdigit():
+            i = int(choice) - 1
+            if 0 <= i < len(OBJECT_PRESETS):
+                return OBJECT_PRESETS[i]
+        print("编号无效，请重新输入。")
+
+
+def _run_interactive_session(
+    profile: RealHardwareProfile,
+    dry_run: bool,
+    runs_dir: Path = DEFAULT_RUNS_DIR,
+) -> None:
+    pol_bundle = _select_policy_interactive(profile, runs_dir=runs_dir)
+    if pol_bundle is None:
+        return
+    obj_preset = _select_object_interactive(profile)
+    if obj_preset is None:
+        return
+
+    trials = int(_prompt_default("每组测试轮数", "1" if dry_run else "5"))
+    record_diag = _prompt_yes_no(
+        "是否同步采集诊断数据（触觉图像序列 + 多步预测 + 关键帧分析图）？",
+        default=profile.record_diagnostics,
+    )
+    use_guard = _prompt_yes_no(
+        f"是否开启软件过力安全护栏 ({obj_preset.soft_force_limit}/{obj_preset.hard_force_limit})？",
+        default=True,
+    )
+
+    if not dry_run:
+        confirm = input("确认夹爪工作区安全无障碍，按 ENTER 使能电机（q 取消）: ")
+        if confirm.strip().lower() == "q":
+            print("已取消，电机未使能。")
+            return
+
+    # Enable image reading if diagnostic recording is ON or if user may switch to image models in session
+    hw_cfg = XenseHardwareConfig(
+        side=profile.side,
+        mcu_device=profile.mcu_device,
+        left_sensor_id=_parse_sensor_id(profile.left_sensor),
+        right_sensor_id=_parse_sensor_id(profile.right_sensor),
+        read_tactile_images=record_diag or pol_bundle[0].uses_tactile_images,
+        swap_fingers=profile.swap_fingers,
+        bgr_to_rgb=profile.bgr_to_rgb,
+        image_rotate=profile.image_rotate,
+        dry_run=dry_run,
+        open_on_close=not dry_run,
+        open_on_close_target=profile.initial_open,
+    )
+
+    with XenseHardwareBackend(hw_cfg) as backend:
+        while True:
+            policy, policy_arch, ckpt_str = pol_bundle
+            if policy.uses_tactile_images and not backend.config.read_tactile_images:
+                print("提示：当前会话启动时未开启图像读取，请退出后重新选择图像策略或开启诊断采集。")
+                break
+
+            safety_cfg = SafetyConfig(
+                pos_min=profile.pos_min,
+                pos_max=profile.pos_max,
+                max_close_step=obj_preset.max_close_step,
+                max_open_step=0.02,
+                anchor_mode=profile.anchor_mode,  # type: ignore[arg-type]
+                enable_force_guard=use_guard,
+                soft_force_limit=obj_preset.soft_force_limit,
+                hard_force_limit=obj_preset.hard_force_limit,
+            )
+            _execute_trial_batch(
+                backend=backend,
+                policy=policy,
+                policy_arch=policy_arch,
+                ckpt_str=ckpt_str,
+                object_name=obj_preset.key,
+                object_category=obj_preset.category,
+                trials=trials,
+                profile=profile,
+                safety_cfg=safety_cfg,
+                dry_run=dry_run,
+                record_diagnostics=record_diag,
+            )
+
+            print("\n本组实验结束，无需重连设备，请选择下一步：")
+            print("  [1] 换下一个模型（继续测同一物体）")
+            print("  [2] 换下一个物体（继续测当前模型）")
+            print("  [3] 打印当前实时汇总报告")
+            print("  [0] 结束会话并安全释放夹爪")
+            nxt = input("请选择: ").strip()
+            if nxt == "1":
+                new_pol = _select_policy_interactive(profile, runs_dir=runs_dir)
+                if new_pol is not None:
+                    pol_bundle = new_pol
+            elif nxt == "2":
+                new_obj = _select_object_interactive(profile)
+                if new_obj is not None:
+                    obj_preset = new_obj
+            elif nxt == "3":
+                _cmd_report(Path(profile.output_dir))
+                if not _prompt_yes_no("是否继续下一组实验？", default=True):
+                    break
+            else:
+                break
+
+
+def _interactive_main_menu(config_path: Path, runs_dir: Path) -> None:
+    while True:
+        profile = load_hardware_profile(config_path)
+        cfg_status = "已加载" if config_path.exists() else "未创建(使用默认)"
+        print("\n====================================================")
+        print("   XTac-UMI G1 真机泛化评测与模型诊断控制台")
+        print("====================================================")
+        print(
+            f"配置 ({config_path}, {cfg_status}): side={profile.side}, "
+            f"L={profile.left_sensor}, R={profile.right_sensor}, "
+            f"rotate={profile.image_rotate}, diag={'ON' if profile.record_diagnostics else 'OFF'}"
+        )
+        print("  [1] 扫描夹爪设备（零动作）")
+        print("  [2] 传感器核验（电机不上电，保存 sensor_check.png）")
+        print("  [3] Dry-Run 推理验证（电机不上电，手捏测模型刹车）")
+        print("  [4] 开始真机泛化实验（点选模型与物体，连续测试）")
+        print("  [5] 查看 / 导出当前实验汇总报告")
+        print("  [6] 创建 / 修改硬件配置文件")
+        print("  [0] 退出")
+
+        choice = input("请选择操作 [0-6]: ").strip()
+        try:
+            if choice == "1":
+                _cmd_scan()
+            elif choice == "2":
+                _cmd_check_sensors(profile)
+            elif choice == "3":
+                _run_interactive_session(profile, dry_run=True, runs_dir=runs_dir)
+            elif choice == "4":
+                _run_interactive_session(profile, dry_run=False, runs_dir=runs_dir)
+            elif choice == "5":
+                _cmd_report(Path(profile.output_dir))
+            elif choice == "6":
+                _cmd_init_config(config_path)
+            elif choice == "0":
+                print("已退出。")
+                return
+            else:
+                print("请输入 0-6 之间的数字。")
+        except Exception as exc:
+            print(f"\n[错误] {exc}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="XTac-UMI G1 real-hardware runner (run with no args for interactive menu)."
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_CONFIG_PATH,
+        help="Path to hardware YAML profile (default: configs/real_hardware.yaml).",
+    )
+    parser.add_argument(
+        "--runs-dir",
+        type=Path,
+        default=DEFAULT_RUNS_DIR,
+        help="Directory scanned for trained best.pt checkpoints.",
+    )
+
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("init", help="Interactive wizard to create/update configs/real_hardware.yaml.")
+    sub.add_parser("scan", help="Zero-motion scan of connected XTac-UMI G1 grippers.")
+
+    p_check = sub.add_parser("check", help="Read-only 30-frame sensor check (saves sensor_check.png).")
+    p_check.add_argument("--sensor-only", action="store_true", help="Skip FollowerGripper connection.")
+
+    for cmd_name, help_text in (
+        ("dry", "Live 30 Hz sensor + policy inference test with motor OFF."),
+        ("run", "Real closed-loop generalization trials with motor ON."),
+    ):
+        p = sub.add_parser(cmd_name, help=help_text)
+        p.add_argument(
+            "--model",
+            "-m",
+            type=str,
+            required=True,
+            help="Run folder short name (e.g. ms_h1_force_gru), baseline name, or path to best.pt.",
+        )
+        p.add_argument("--policy-name", type=str, default=None, help="Optional custom label.")
+        p.add_argument(
+            "--preset",
+            "-p",
+            choices=tuple(OBJECT_PRESET_MAP.keys()),
+            default=None,
+            help="Object stiffness preset (auto-sets category and recommended force guard).",
+        )
+        p.add_argument("--object-name", "-o", type=str, default=None, help="Custom object name.")
+        p.add_argument("--object-category", type=str, default=None, help="Custom object category.")
+        p.add_argument(
+            "--trials",
+            "-n",
+            type=int,
+            default=1 if cmd_name == "dry" else 5,
+            help="Number of trials to execute.",
+        )
+        p.add_argument(
+            "--record-data",
+            dest="record_data",
+            action="store_true",
+            default=None,
+            help="Record full diagnostic .npz (images + 6D force + raw chunks) and 4-keyframe strip.",
+        )
+        p.add_argument(
+            "--no-record-data",
+            dest="record_data",
+            action="store_false",
+            help="Disable diagnostic data recording for this run.",
+        )
+        p.add_argument("--soft-force-limit", type=float, default=None, help="Override soft limit.")
+        p.add_argument("--hard-force-limit", type=float, default=None, help="Override hard limit.")
+        p.add_argument("--no-force-guard", action="store_true", help="Disable software force guard.")
+        p.add_argument("--sensor-only", action="store_true", help="Skip FollowerGripper (dry-run).")
+        p.add_argument("--output-dir", type=Path, default=None, help="Override output directory.")
+
+    p_rep = sub.add_parser("report", help="Print and regenerate real_eval_summary.md/.json.")
+    p_rep.add_argument("--log", type=Path, default=None, help="Explicit path to JSONL log.")
+    p_rep.add_argument("--output-dir", type=Path, default=None, help="Override output directory.")
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if args.command is None:
+        _interactive_main_menu(args.config, args.runs_dir)
+        return
+
+    if args.command == "init":
+        _cmd_init_config(args.config)
+        return
+
+    if args.command == "scan":
+        _cmd_scan()
+        return
+
+    profile = load_hardware_profile(args.config)
+
+    if args.command == "check":
+        _cmd_check_sensors(profile, sensor_only=args.sensor_only)
+        return
+
+    if args.command == "report":
+        out_dir = args.output_dir or Path(profile.output_dir)
+        _cmd_report(out_dir, log_path=args.log)
+        return
+
+    if args.command in ("dry", "run"):
+        dry_run = args.command == "dry"
+        if args.output_dir is not None:
+            profile = replace(profile, output_dir=str(args.output_dir))
+
+        policy, policy_arch, ckpt_str = _instantiate_policy(
+            args.model, profile, runs_dir=args.runs_dir, custom_name=args.policy_name
+        )
+
+        preset = OBJECT_PRESET_MAP[args.preset] if args.preset else None
+        obj_name = args.object_name or (preset.key if preset else "unseen_object")
+        obj_cat = args.object_category or (preset.category if preset else "unseen")
+        soft_lim = (
+            args.soft_force_limit
+            if args.soft_force_limit is not None
+            else (preset.soft_force_limit if preset else profile.soft_force_limit)
+        )
+        hard_lim = (
+            args.hard_force_limit
+            if args.hard_force_limit is not None
+            else (preset.hard_force_limit if preset else profile.hard_force_limit)
+        )
+        max_close = preset.max_close_step if preset else profile.max_close_step
+        record_diag = (
+            profile.record_diagnostics if args.record_data is None else bool(args.record_data)
+        )
+
+        if not dry_run:
+            confirm = input("确认夹爪工作区安全无障碍，按 ENTER 使能电机（q 取消）: ")
+            if confirm.strip().lower() == "q":
+                print("已取消，电机未使能。")
+                return
+
+        hw_cfg = XenseHardwareConfig(
+            side=profile.side,
+            mcu_device=profile.mcu_device,
+            left_sensor_id=_parse_sensor_id(profile.left_sensor),
+            right_sensor_id=_parse_sensor_id(profile.right_sensor),
+            read_tactile_images=record_diag or policy.uses_tactile_images,
+            swap_fingers=profile.swap_fingers,
+            bgr_to_rgb=profile.bgr_to_rgb,
+            image_rotate=profile.image_rotate,
+            dry_run=dry_run,
+            sensor_only=args.sensor_only,
+            open_on_close=not dry_run,
+            open_on_close_target=profile.initial_open,
+        )
+        safety_cfg = SafetyConfig(
+            pos_min=profile.pos_min,
+            pos_max=profile.pos_max,
+            max_close_step=max_close,
+            max_open_step=0.02,
+            anchor_mode=profile.anchor_mode,  # type: ignore[arg-type]
+            enable_force_guard=not args.no_force_guard,
+            soft_force_limit=soft_lim,
+            hard_force_limit=hard_lim,
+        )
+        with XenseHardwareBackend(hw_cfg) as backend:
+            _execute_trial_batch(
+                backend=backend,
+                policy=policy,
+                policy_arch=policy_arch,
+                ckpt_str=ckpt_str,
+                object_name=obj_name,
+                object_category=obj_cat,
+                trials=args.trials,
+                profile=profile,
+                safety_cfg=safety_cfg,
+                dry_run=dry_run,
+                record_diagnostics=record_diag,
+            )
 
 
 if __name__ == "__main__":

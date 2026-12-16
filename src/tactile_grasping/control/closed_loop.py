@@ -211,6 +211,7 @@ class ControlStepRecord:
     force_12d: np.ndarray
     safety_flags: tuple[str, ...]
     inference_ms: float
+    raw_chunk: np.ndarray | None = None
 
 
 @dataclass
@@ -297,6 +298,7 @@ class ClosedLoopGraspController:
         self.state: ControllerState = "IDLE"
         self.step_count: int = 0
         self.last_target_pos: float | None = None
+        self.last_observation: GripperObservation | None = None
         self._has_contacted: bool = False
         self._settled_streak: int = 0
         self._trace = ControlTrace(policy_name=self.policy.name)
@@ -317,6 +319,7 @@ class ClosedLoopGraspController:
         self.state = "IDLE"
         self.step_count = 0
         self.last_target_pos = None
+        self.last_observation = None
         self._has_contacted = False
         self._settled_streak = 0
         self._trace = ControlTrace(policy_name=self.policy.name)
@@ -354,6 +357,7 @@ class ClosedLoopGraspController:
             self.calibrate()
 
         obs = self.backend.get_observation()
+        self.last_observation = obs
         window = self.history.push(obs)
 
         if self.last_target_pos is None:
@@ -425,6 +429,7 @@ class ClosedLoopGraspController:
             force_12d=window.force[-1].copy(),
             safety_flags=cmd.safety_flags,
             inference_ms=infer_ms,
+            raw_chunk=np.asarray(raw_chunk, dtype=np.float32).copy(),
         )
         self._trace.records.append(record)
         self.step_count += 1
