@@ -9,7 +9,7 @@ import torch
 from tactile_grasping.models import PolicyConfig, TactileEncoder, TactileGraspPolicy
 
 
-@pytest.mark.parametrize("arch", ["no_tactile", "cnn_mlp", "cnn_gru"])
+@pytest.mark.parametrize("arch", ["no_tactile", "force_gru", "cnn_mlp", "cnn_gru"])
 def test_policy_forward_shapes_and_gradients(arch: str) -> None:
     cfg = PolicyConfig(arch=arch, history_len=4, horizon=4)  # type: ignore[arg-type]
     policy = TactileGraspPolicy(cfg)
@@ -17,8 +17,9 @@ def test_policy_forward_shapes_and_gradients(arch: str) -> None:
 
     tactile = torch.randn(2, 4, 6, 128, 224)
     gripper_pos = torch.rand(2, 4, 1)
+    force = torch.randn(2, 4, 12)
 
-    pred_norm = policy(tactile, gripper_pos)
+    pred_norm = policy(tactile, gripper_pos, force=force)
     assert pred_norm.shape == (2, 4)
     assert pred_norm.dtype == torch.float32
     assert torch.isfinite(pred_norm).all()
@@ -104,3 +105,37 @@ def test_policy_config_and_input_validation_errors() -> None:
 
     with pytest.raises(ValueError, match="Expected mean/std shape"):
         policy.set_action_stats(np.zeros(2), np.ones(2))
+
+    force_policy = TactileGraspPolicy(PolicyConfig(arch="force_gru", history_len=4, horizon=4))
+    with pytest.raises(ValueError, match="requires force"):
+        force_policy(None, torch.rand(2, 4, 1), force=None)
+
+
+def test_force_gru_ignores_images_and_preserves_legacy_state_dict() -> None:
+    # Legacy architectures must not carry force_mean/std keys so old v1 checkpoints load strictly
+    for legacy_arch in ("no_tactile", "cnn_mlp", "cnn_gru"):
+        legacy = TactileGraspPolicy(PolicyConfig(arch=legacy_arch))  # type: ignore[arg-type]
+        assert "force_mean" not in legacy.state_dict()
+        assert "force_std" not in legacy.state_dict()
+
+    cfg = PolicyConfig(arch="force_gru", history_len=4, horizon=4, dropout=0.0)
+    policy = TactileGraspPolicy(cfg)
+    policy.eval()
+
+    mean = np.linspace(-1.0, 1.0, 12, dtype=np.float32)
+    std = np.linspace(0.5, 2.0, 12, dtype=np.float32)
+    policy.set_force_stats(mean, std)
+
+    gripper_pos = torch.rand(2, 4, 1)
+    force = torch.randn(2, 4, 12)
+    with torch.no_grad():
+        out_none = policy.predict_delta(None, gripper_pos, force=force)
+        out_noise = policy.predict_delta(torch.randn(2, 4, 6, 32, 56), gripper_pos, force=force)
+    assert torch.allclose(out_none, out_noise)
+
+    reloaded = TactileGraspPolicy(cfg)
+    reloaded.load_state_dict(policy.state_dict())
+    reloaded.eval()
+    with torch.no_grad():
+        out_reloaded = reloaded.predict_delta(None, gripper_pos, force=force)
+    assert torch.allclose(out_none, out_reloaded, atol=1e-6)

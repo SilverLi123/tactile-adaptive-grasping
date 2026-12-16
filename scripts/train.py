@@ -40,7 +40,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--arch",
-        choices=("no_tactile", "cnn_mlp", "cnn_gru"),
+        choices=("no_tactile", "force_gru", "cnn_mlp", "cnn_gru"),
         default="cnn_mlp",
         help="Policy architecture to train.",
     )
@@ -174,7 +174,13 @@ def main() -> None:
     output_dir = args.output_dir or (Path("outputs") / "runs" / args.arch)
     allowed_types = ("object_grasp",) if args.object_only else None
 
-    needs_tactile = args.arch != "no_tactile"
+    policy_cfg = PolicyConfig(
+        arch=args.arch,
+        history_len=args.history_len,
+        horizon=args.horizon,
+        dropout=args.dropout,
+    )
+    needs_tactile = policy_cfg.uses_tactile_images
     train_ds = TactileGraspDataset(
         processed_dir=processed_dir,
         split="train",
@@ -202,13 +208,6 @@ def main() -> None:
         show_progress=True,
         load_tactile=needs_tactile,
         return_raw_uint8=needs_tactile,
-    )
-
-    policy_cfg = PolicyConfig(
-        arch=args.arch,
-        history_len=args.history_len,
-        horizon=args.horizon,
-        dropout=args.dropout,
     )
     train_cfg = TrainConfig(
         epochs=args.epochs,

@@ -2,11 +2,12 @@
 
 ## 1. 统一多架构策略设计（`TactileGraspPolicy`）
 
-对照 `docs/plan.md` 第 4.3 节与第 5 节的对比实验需求，Module 4 用单一模型类 `TactileGraspPolicy` 通过 `PolicyConfig.arch` 统一支持 3 种可公平对比的策略架构：
+对照 `docs/plan.md` 第 4.3 节与第 5 节的对比实验需求，Module 4 用单一模型类 `TactileGraspPolicy` 通过 `PolicyConfig.arch` 统一支持 4 种可公平对比的策略架构：
 
 | 模式（`arch`） | 输入模态 | 时序融合方式 | 默认可训练参数量 | 研究角色 |
 |---|---|---|---:|---|
 | `no_tactile` | 仅夹爪历史开合度 `(B, H, 1)` | 展平 `(B, H)` → MLP | **17,668** | 无触觉对照基线（验证触觉反馈必要性） |
+| `force_gru` | 双指 12 维物理合力 + 夹爪开合度 | `LayerNorm` 投影 + 状态投影 → 单层 GRU → MLP | **121,348** | 纯物理力模态消融（对齐 FARM 论文与真机 `xensesdk` `ForceResultant`） |
 | `cnn_mlp` | 双侧触觉图 + 夹爪开合度 | 每帧共享 CNN + 状态投影拼接 → 展平 `(B, H*160)` → MLP | **344,260** | 核心视触觉行为克隆基线 |
 | `cnn_gru` | 双侧触觉图 + 夹爪开合度 | 每帧共享 CNN + 状态投影拼接 → 单层 GRU → 取末步 `(B, 128)` → MLP | **390,084** | 时序动态建模进阶版（捕捉刚度变化与滑移） |
 
@@ -23,9 +24,10 @@
    - Module 3 实测 `target_delta` 的 4 步标准差相差 3.3 倍（`0.00251` vs `0.00828`）。将 `action_mean` 与 `action_std` 存为模型 `buffer`，随 `state_dict` 自动保存/加载：
      - 训练阶段 `forward()` 预测标准化空间 `delta_w_norm`；
      - 推理阶段 `predict_delta()` 自动反标准化输出真实物理尺度增量 $\widehat{\Delta w}$。
-5. **严格隔离的无触觉消融**：
-   - `no_tactile` 模式下不构建触觉编码器且完全忽略 `tactile` 参数（单测已验证输入全零与高幅随机噪声时输出严格一致）。
+5. **严格隔离的无触觉与物理力消融**：
+   - `no_tactile` 模式下不构建触觉编码器且完全忽略 `tactile` 参数（单测已验证输入全零与高幅随机噪声时输出严格一致）；
+   - `force_gru` 仅注册 `force_mean / force_std` 缓冲区（仅在训练集拟合，避免破坏旧版 `no_tactile / cnn_mlp / cnn_gru` 权重的 `state_dict` 严格加载），训练与评测时自动跳过图像加载（`load_tactile=False`）。
 
 ## 3. 单元测试验证
 
-- `tests/test_grasp_policy.py`（共 8 组测试，含参数化覆盖全部 3 种架构）与全仓库共 **35 项测试全部通过（0 warning）**，验证了前向输出形状、全参数梯度流通、`no_tactile` 零泄漏、任意图像分辨率兼容、`cnn_gru` 变长序列支持以及标准化缓冲区在 `state_dict` 重载后的一致性。
+- `tests/test_grasp_policy.py` 与全仓库共 **48 项测试全部通过（0 warning）**，验证了全部 4 种架构的前向输出形状、全参数梯度流通、`no_tactile / force_gru` 图像隔离、旧权重 `state_dict` 向后兼容、任意图像分辨率兼容以及标准化缓冲区持久化一致性。

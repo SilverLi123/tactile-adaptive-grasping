@@ -539,6 +539,41 @@ class TactileGraspDataset(Dataset[dict[str, torch.Tensor]]):
             return np.zeros((0, self.horizon), dtype=np.float32)
         return np.concatenate(chunks, axis=0)
 
+    def get_all_forces(self) -> np.ndarray:
+        """Load all usable bilateral 12-D force vectors (N, 12) without loading image tensors."""
+        if not self._index:
+            return np.zeros((0, 12), dtype=np.float32)
+
+        chunks: list[np.ndarray] = []
+        for seg_idx, meta in enumerate(self.segments):
+            if self.cache_in_memory:
+                f_l = self._mem_cache[seg_idx]["force_left"].astype(np.float32)
+                f_r = self._mem_cache[seg_idx]["force_right"].astype(np.float32)
+            else:
+                npz_path = self.processed_dir / meta["file"]
+                with np.load(npz_path) as data:
+                    f_l = data["force_left"].astype(np.float32)
+                    f_r = data["force_right"].astype(np.float32)
+
+            usable_len = len(f_l) - self.trim_end_frames - self.horizon
+            if usable_len <= 0:
+                continue
+            chunks.append(np.concatenate([f_l[:usable_len], f_r[:usable_len]], axis=-1))
+
+        if not chunks:
+            return np.zeros((0, 12), dtype=np.float32)
+        return np.concatenate(chunks, axis=0)
+
+
+def compute_force_stats(dataset: TactileGraspDataset) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-channel (mean, std) of 12-D bilateral force without loading tactile images."""
+    forces = dataset.get_all_forces()
+    if len(forces) == 0:
+        raise ValueError("Cannot compute force stats on an empty dataset.")
+    mean = np.mean(forces, axis=0).astype(np.float32)
+    std = np.std(forces, axis=0).astype(np.float32)
+    return mean, std
+
 
 def compute_action_stats(
     dataset: TactileGraspDataset,

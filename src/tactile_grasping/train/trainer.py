@@ -17,6 +17,7 @@ from tqdm import tqdm
 from tactile_grasping.data import (
     TactileGraspDataset,
     compute_action_stats,
+    compute_force_stats,
     compute_sample_weights,
 )
 from tactile_grasping.models import PolicyConfig, TactileGraspPolicy
@@ -227,7 +228,8 @@ def evaluate_policy(
     pred_chunks: list[np.ndarray] = []
     target_chunks: list[np.ndarray] = []
 
-    use_tactile = policy.config.arch != "no_tactile"
+    use_tactile = policy.config.uses_tactile_images
+    use_force = policy.config.uses_force
     amp_enabled = use_amp and device.type == "cuda"
 
     eval_iter = (
@@ -241,11 +243,12 @@ def evaluate_policy(
             if use_tactile
             else None
         )
+        force = batch["force"].to(device, non_blocking=True) if use_force else None
         gripper_pos = batch["gripper_pos"].to(device, non_blocking=True)
         target_delta = batch["target_delta"].to(device, non_blocking=True)
 
         with torch.amp.autocast("cuda", enabled=amp_enabled):
-            pred_norm = policy(tactile, gripper_pos)
+            pred_norm = policy(tactile, gripper_pos, force=force)
             target_norm = policy.normalize_action(target_delta)
             loss = loss_fn(pred_norm, target_norm)
 
@@ -331,10 +334,13 @@ def train_policy(
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
-    # Fit action normalization strictly on the training split to prevent validation leakage
+    # Fit action (and force, if used) normalization strictly on the training split to prevent leakage
     train_stats = compute_action_stats(train_dataset, stationary_threshold=train_config.active_threshold)
     policy = TactileGraspPolicy(policy_config).to(device)
     policy.set_action_stats(train_stats.mean, train_stats.std)
+    if policy_config.uses_force:
+        force_mean, force_std = compute_force_stats(train_dataset)
+        policy.set_force_stats(force_mean, force_std)
 
     if train_config.use_weighted_sampler:
         weights = compute_sample_weights(
@@ -382,7 +388,8 @@ def train_policy(
     best_val_metrics: EvalMetrics | None = None
     best_ckpt_path = out_path / "best.pt"
     history: list[dict[str, float]] = []
-    use_tactile = policy_config.arch != "no_tactile"
+    use_tactile = policy_config.uses_tactile_images
+    use_force = policy_config.uses_force
     amp_enabled = train_config.use_amp and device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
@@ -419,12 +426,13 @@ def train_policy(
                 if use_tactile
                 else None
             )
+            force = batch["force"].to(device, non_blocking=True) if use_force else None
             gripper_pos = batch["gripper_pos"].to(device, non_blocking=True)
             target_delta = batch["target_delta"].to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=amp_enabled):
-                pred_norm = policy(tactile, gripper_pos)
+                pred_norm = policy(tactile, gripper_pos, force=force)
                 target_norm = policy.normalize_action(target_delta)
                 loss = loss_fn(pred_norm, target_norm)
 

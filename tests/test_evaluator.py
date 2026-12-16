@@ -114,6 +114,14 @@ def test_compare_checkpoints_overall_and_by_task(tmp_path: Path) -> None:
         tmp_path / "run_no_tactile",
         verbose=False,
     )
+    res_force = train_policy(
+        train_ds,
+        val_ds,
+        PolicyConfig(arch="force_gru", history_len=4, horizon=4, hidden_dim=32, force_embed_dim=16, gru_hidden_dim=32),
+        train_cfg,
+        tmp_path / "run_force_gru",
+        verbose=False,
+    )
     res_gru = train_policy(
         train_ds,
         val_ds,
@@ -126,6 +134,7 @@ def test_compare_checkpoints_overall_and_by_task(tmp_path: Path) -> None:
     report = compare_checkpoints(
         checkpoints={
             "no_tactile": res_no_tac.best_checkpoint,
+            "force_gru": res_force.best_checkpoint,
             "cnn_gru": res_gru.best_checkpoint,
         },
         processed_dir=proc_dir,
@@ -134,7 +143,7 @@ def test_compare_checkpoints_overall_and_by_task(tmp_path: Path) -> None:
     )
 
     assert report.tasks == ["task_rigid", "task_soft"]
-    assert [m.name for m in report.models] == ["zero_baseline", "no_tactile", "cnn_gru"]
+    assert [m.name for m in report.models] == ["zero_baseline", "no_tactile", "force_gru", "cnn_gru"]
     assert len(report.segment_traces) == 2
 
     for m in report.models:

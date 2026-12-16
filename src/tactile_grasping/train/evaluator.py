@@ -315,7 +315,7 @@ def compare_checkpoints(
 
     assert shared_history is not None and shared_horizon is not None
 
-    needs_tactile = any(p.config.arch != "no_tactile" for _, _, p in loaded_models)
+    needs_tactile = any(p.config.uses_tactile_images for _, _, p in loaded_models)
     dataset = TactileGraspDataset(
         processed_dir=proc_path,
         split=split,

@@ -1,0 +1,59 @@
+# 项目问题排查与技术迭代记录表（报告写作素材）
+
+本文档持续汇总项目从 Module 1 到 Module 6 开发、数据处理、模型训练与跨物体评测过程中真实遇到的**工程问题、数据质量问题与科学/算法问题**，所有数据均来自仓库内可复现实验与单元测试，便于后续撰写技术报告或论文中的“问题分析（Failure Analysis）”、“消融与改进（Ablation & Iteration）”章节。
+
+---
+
+## 一、工程与基础设施问题（Data Pipeline & Compute）
+
+| 编号 | 阶段 | 问题现象 | 根因定位 | 解决方案 | 验证结果与状态 |
+|---|---|---|---|---|---|
+| **E-01** | Module 1 | `.gitignore` 中的 `data/` 规则误忽略了源码目录 `src/tactile_grasping/data/`，导致核心模块未进入 Git 跟踪 | 未锚定根目录的 `data/` 会递归匹配任意层级同名子目录 | 改为根目录锚定 `/data/` 与 `/outputs/`；同步将 `AGENT.md` 更正为 `AGENTS.md` | **已解决**（Commit `0036e23`，源码正常跟踪） |
+| **E-02** | Module 1 | LeRobot v3 多 episode 共享单个 `.mp4` 视频文件时，非第 0 条 episode 解码图像错位 | 早期脚本默认从 `start_frame=0` 解码，未按 `meta/episodes/**/*.parquet` 中的起止时间戳偏移 | 实现 `resolve_episode_video_slice()` 与 `read_episode_video_frames()`，基于官方时间戳精确对齐帧号 | **已解决**（单元测试全覆盖） |
+| **E-03** | Module 1–3 | WSL2 系统盘（C 盘）剩余仅 ~13 GB，且不同机器/平台（WSL2、Colab、服务器）数据目录不一致 | 硬编码 `data/` 相对路径且 `uv`/HF 缓存默认落在主盘 | 实现跨平台路径解析 `get_data_root()`，支持环境变量 `TACTILE_DATA_ROOT` / `TACTILE_DATASETS_DIR` / `TACTILE_HF_CACHE_DIR` 统一重定向至大容量盘（`/mnt/d` 或 `/content`） | **已解决** |
+| **E-04** | Module 1 | 本地运行 `pytest` 时被系统全局 ROS 2 Jazzy 插件拦截并报 `ModuleNotFoundError: No module named 'lark'` | ROS 2 的 `pytest11` entry points 注入了隔离 `.venv` 环境 | 在 `pyproject.toml` 中永久配置 `addopts = "-p no:launch_testing -p no:launch_testing_ros_pytest_entrypoint -p no:launch_ros"` | **已解决**（45/45 测试零警告通过） |
+| **E-05** | Module 5 | 本地 WSL2 训练 `cnn_gru` 发生内存溢出（OOM），直接导致 WSL2 实例崩溃 | WSL2 可用内存仅 ~8 GB，同时开启 `--cache-in-memory` 与 `--num-workers 4` 时多进程 `fork` 复制了 4 份 ~1.85 GB 的解压缓存；而不开缓存时跨 `/mnt/d` 随机读取 65 个 `.npz` 文件导致严重磁盘 I/O 瓶颈 | 本地 WSL2 改用 `--num-workers 0 --cache-in-memory`（单进程驻留内存，仅占 ~1.85 GB）；多刚度大数据集迁移至 Google Colab T4（16 GB VRAM / 12.7 GB RAM）训练 | **已解决** |
+| **E-06** | Module 5–6 | Colab T4 上 GPU 利用率极低、单轮训练耗时过长（约 300 s/epoch） | `DataLoader` 在 CPU 端对每个样本逐帧执行 `uint8 → float32` 转换、参考帧相减与轴转置（单轮 CPU 内存读写高达 ~360 GB），拖慢 GPU；且 `no_tactile` 仍无谓加载触觉图像 | ① `no_tactile` 设置 `load_tactile=False` 跳过读图；② Dataset 支持 `return_raw_uint8=True`，将类型转换与减参考帧移至 GPU 端 `prepare_tactile_batch()` 批量并行执行；③ 开启 CUDA AMP FP16 自动混合精度 | **已解决**（训练显著提速，T4 上完整 20 轮多刚度训练可稳定完成） |
+
+---
+
+## 二、数据切分与标注质量问题（Module 2–3）
+
+| 编号 | 阶段 | 问题现象 | 根因定位 | 解决方案 | 验证结果与状态 |
+|---|---|---|---|---|---|
+| **D-01** | Module 2 | 鸡蛋数据集实测发现 1 处相邻片段重叠 5 帧（`ep03 right` `seg#5` 与 `seg#6`），且 `seg#6` 起始帧残留接触力 `0.259` | 两段薄盖捏合间隔 11 帧（略大于 `merge_gap_frames=10`），而旧逻辑仅用 `prev_contact_end` 而非 `prev_end_frame` 截断前导缓冲 | `seg_start` 改用 `prev_end_frame` 下界截断，`seg_end` 受 `next_contact_start` 上界约束 | **已解决**（重叠对数 `1 → 0`，Commit `95404fb`） |
+| **D-02** | Module 2 | 无条件取片段起始帧 `seg.start_frame` 作为无接触参考帧时，全量 79 段中有 7 段参考帧接触力 `> 0.05`（最高达 `0.259`） | 紧邻前一段接触尾迹或操作员未完全松开导致 `seg.start_frame` 并非真正空载状态 | 新增 `load_episode_reference_frames()` 读取 LeRobot v3 官方 `tactile/*/reference_frame_index`（帧 0，100% 空载），逐指校验 `F <= 0.05`，不合格自动回退至官方参考帧并记录来源 | **已解决**（150 路用 `segment_start`、8 路回退 `metadata`，最大参考帧力降至 `0.0401 <= 0.05`） |
+| **D-03** | Module 2 | 接触力阈值 `max(left, right)` 将少量单指蹭碰/单指压盖误切为双指抓取（共 3 段物体区单指误触 + 8 段单指轻触盖） | 单侧指尖受压即可触发 `max(left, right) >= force_on` | 保留主检测逻辑不变，新增可选持续双指接触过滤 `require_bilateral_contact`（统计 `max_bilateral_run`）以及片段类型标注 `object_grasp` / `lid_pinch` / `wide_contact` | **已解决**（开启双指过滤可精准滤除全部 3 段单指误触，同时保持 `60/60` 主鸡蛋抓取 100% 检出） |
+| **D-04** | Module 2 | 默认 `post_contact_frames=5` 时，45.6%（36/79）片段在结束帧处于主动张开松手中途，易引起因果混淆 | 鸡蛋落入蛋托后力先降到阈值以下，随后约 `+5` 帧人手才继续松开；纯触觉策略无法仅凭触觉判断“臂部是否到达放置点该松手” | 将默认 `post_contact_frames` 调整为 `0`；Dataset 层保留 `trim_end_frames` 以便必要时进一步裁剪尾部松手帧 | **已缓解**（结束帧主动张开比例由 `45.6% → 29.1%`，`q99` 张开尾由 `+0.00761 → +0.00222`） |
+| **D-05** | Module 2–3 | 动作标签极度不平衡：单步 `delta_w` 有 `84.2%` 为准静止帧（`horizon=4` 时仍有 `60.9%` 静止），且各预测步长方差相差 3.3 倍 | 人类示教中“提前预闭合 → 短暂微调 → 长时间匀速稳态搬运”占绝大多数；直接用原始 MSE 易退化为“恒输出 0” | ① 仅在训练集上计算 `action_mean / std` 做标准化；② 训练采样默认启用 `WeightedRandomSampler(active_weight=3.0)`；③ 评测强制引入 `Zero Baseline` 与 `Active-Frame MAE / Sign Acc` | **已解决**（所有训练模型 `Active MAE` 均显著优于 `Zero Baseline`） |
+
+---
+
+## 三、模型架构、训练与评测科学问题（Module 4–6）
+
+| 编号 | 阶段 | 问题现象 | 根因定位 | 解决方案 / 后续计划 | 验证结果与状态 |
+|---|---|---|---|---|---|
+| **S-01** | Module 5–6 | **全局开环平均指标掩盖触觉优势**：在 `multi_stiffness val` 总表上，`no_tactile` 的 `Active MAE`（`0.004528`）与 `Sign Acc`（`93.6%`）反而高于 `cnn_gru`（`0.005509` / `78.5%`）与 `cnn_mlp`（`0.005733` / `82.9%`） | ① **开环速度惯性捷径（Copycat Shortcut）**：输入 4 帧真实历史位置 `w[t-3..t]` 后，`no_tactile` 仅凭平滑速度外推即可在绝大多数非碰撞帧拿到极低误差；② **关键事件被稀释**：真正需要触觉判断的“接触刹停拐点”仅占总帧数的极小比例 | ① **已实施**：在 Module 6 新增接触刹停窗口指标 `ContactOnsetMetrics`（`contact_start ± 10` 帧的 `Post-Contact Overclose` 与 `Overclose Rate`）；② **下一步**：在 Colab 运行 `--history-len 1` 消融实验，彻底剥离 4 帧历史速度外推捷径 | **核心机理已证实**：接触后过压指标显示，在软面包上 `cnn_gru` 将过压量降低 **84.0%**（过压率 `62.3% → 16.2%`），在易碎鸡蛋上降低 **48.8%**（`39.6% → 24.0%`）；`H=1` 消融**待执行** |
+| **S-02** | Module 5–6 | **单任务“记尺寸捷径”在多物体场景彻底失效**：同一份 294 帧鸡蛋验证集，单任务 `no_tactile` 接触后过压率仅 `4.5%`（`0.000207`），但换到多刚度模型后暴涨 **5 倍**至 `39.6%`（`0.001046`），软面包更高达 `62.3%` | 单任务所有鸡蛋宽度相近（`~0.265`），`no_tactile` 可靠死背固定宽度提前刹车；进入多尺寸/多刚度任务（零件 `~0.013`、面包 `0.025–0.486`、鸡蛋 `~0.265`）后，开合度不再唯一对应接触点，无触觉策略盲目按惯性继续闭合 | 作为论文/报告中**论证“多刚度自适应抓取必须引入触觉反馈”的核心对照证据** | **已定量验证**（已归档至 `docs/decisions/06_module6_cross_object_eval.md`） |
+| **S-03** | Module 4–6 | **多任务下触觉 CNN 严重过拟合**：`ms_cnn_mlp` 与 `ms_cnn_gru` 的 `train_loss` 均降至 `~0.048`，而 `val_loss` 分别在第 3、6 轮即停滞在 `0.110 / 0.106`；同时 `cnn_gru` 在未见积木（`unseen_blocks`）少数 OOD 段出现过大预测尖峰 | ① 原始 30 条 episode 样本量有限，且训练未加入任何触觉图像数据增强；② 正则化偏弱（`dropout=0.1, weight_decay=1e-4`）；③ `cnn_mlp` 将 4 帧暴力展平为 `640` 维（头层参数 8 万+）进一步加剧过拟合 | 待 `H=1` 消融完成后，在下一代模型中引入：**触觉图像数据增强**（高斯噪声、亮度/对比度微扰、小幅随机平移）+ **更强正则化**（`dropout=0.3, weight_decay=1e-3`）+ 更紧凑的特征维度 | **已定位，待下一轮模型迭代解决** |
+| **S-04** | Module 4–6 | **`parts-sorting` 上触觉模型出现系统负向预测（`-0.015 ~ -0.020`）**：`cnn_mlp` 在零件上过压率达 `60.6%`，后续纯物理力模型 `force_gru` 在同一验证段（`ep8 left seg#191`）也掉至 `-0.020` | ① **数据层真因（实测证实）**：核查 `seg#191` 原始数据发现左指合力几乎为 `0.00 N`、右指仅 `0.28 N`，实为**单指轻蹭误触片段**；触觉策略因未检测到双指夹紧而持续输出“继续闭合”；② **架构层放大**：`cnn_mlp` 暴力拼 `640` 维无时序结构且用 `AdaptiveAvgPool2d(1)` 稀释小零件局部形变，进一步放大了偏置 | ① 训练与评测开启 `--min-bilateral-run 10` 过滤单指轻蹭段；② 后续迭代可引入**残差触觉融合**（本体主支路稳住基本盘 + 触觉仅输出刹车修正） | **真因已定位**（`seg#191` 单指误触已核验），过滤参数已内置 |
+| **S-05** | Module 6 | **物理力模态 vs 视觉触觉图像的跨物体互补与域外偏移**：新增 `force_gru`（12 维物理合力）后，其在易碎鸡蛋上夺得全场最佳（`Norm Loss 0.0313`、过压 `-47.9%`）且几乎不过拟合（`val_loss 0.0921`），但在软面包上过压高于图像 `cnn_gru`（`0.002322` vs `0.000359`），且在未见硬积木上过压率升至 `58.4%` | 实测法向力中位数 `med_fz` 揭示物理规律：软面包极软受力极弱（`-0.08`）但接触形变面积大，图像更敏感；而未见硬积木受力达 `-1.84`（超出训练集 `-0.08 ~ -0.77` 达 2–3 倍），导致纯物理力模型出现数值域外偏移（OOD） | 作为报告中**论证“物理力与视触觉图像高度互补”的核心科学结论**；后续可探索对力做对数/软限幅缩放或融合 `力 + 图像` | **已定量验证**（已归档至 `docs/results/multi_stiffness_v1/`） |
+| **S-06** | Module 6 | 当前均为**离线开环评测**（每步喂入人类真实历史状态），尚未检验策略在闭环误差累积下的真实防捏碎/防滑落表现 | 离线数据集无法响应策略自身输出改变下一帧触觉图像 | 后续按 `docs/plan.md` 推进轻量化闭环物理仿真或实物夹爪闭环验证 | **规划中（后续阶段）** |
+
+---
+
+## 四、报告写作核心量化证据索引
+
+撰写报告时可直接引用以下已归档的真实实验报告与对比图：
+
+1. **Module 2 全量分段实测与精修前后对比**：[02_module2_grasp_segmentation.md](decisions/02_module2_grasp_segmentation.md)
+2. **Module 5 单任务 `egg_grasp` 对比（`cnn_gru` 全面胜出）**：[05_module5_training_and_eval.md](decisions/05_module5_training_and_eval.md)
+3. **Module 6 多刚度 + 未见物体 + 接触刹停过压完整分析**：[06_module6_cross_object_eval.md](decisions/06_module6_cross_object_eval.md)
+4. **多刚度验证集报告与三面板对比图 / 轨迹叠画图**：
+   - `docs/results/multi_stiffness_v1/eval_multi_stiffness_val/report.md`
+   - `docs/results/multi_stiffness_v1/eval_multi_stiffness_val/metrics_comparison.png`
+   - `docs/results/multi_stiffness_v1/eval_multi_stiffness_val/trajectory_comparison.png`
+5. **未见物体（`unseen_blocks`）零样本泛化报告与对比图**：
+   - `docs/results/multi_stiffness_v1/eval_unseen_blocks/report.md`
+   - `docs/results/multi_stiffness_v1/eval_unseen_blocks/metrics_comparison.png`
+   - `docs/results/multi_stiffness_v1/eval_unseen_blocks/trajectory_comparison.png`

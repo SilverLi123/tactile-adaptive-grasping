@@ -101,7 +101,7 @@ def _create_tiny_processed_dataset(root: Path, image_size: tuple[int, int] = (16
     return root
 
 
-@pytest.mark.parametrize("arch", ["no_tactile", "cnn_mlp", "cnn_gru"])
+@pytest.mark.parametrize("arch", ["no_tactile", "force_gru", "cnn_mlp", "cnn_gru"])
 def test_train_policy_end_to_end_and_checkpoint_reload(tmp_path: Path, arch: str) -> None:
     proc_dir = _create_tiny_processed_dataset(tmp_path / "processed")
     train_ds = TactileGraspDataset(proc_dir, split="train", history_len=4, horizon=4, cache_in_memory=True)
@@ -213,6 +213,17 @@ def test_load_tactile_false_and_raw_uint8_training(tmp_path: Path) -> None:
         verbose=False,
     )
     assert res1.best_checkpoint.exists()
+
+    # 1b) force_gru also trains cleanly with load_tactile=False (zero image I/O)
+    res_force = train_policy(
+        tr_no_tac,
+        va_no_tac,
+        PolicyConfig(arch="force_gru", history_len=4, horizon=4, hidden_dim=16, force_embed_dim=16, gru_hidden_dim=16),
+        TrainConfig(epochs=2, batch_size=8, device="cpu", seed=3),
+        tmp_path / "run_force_fast",
+        verbose=False,
+    )
+    assert res_force.best_checkpoint.exists()
 
     # 2) cnn_gru with return_raw_uint8=True trains cleanly end to end
     tr_raw = TactileGraspDataset(proc_dir, split="train", return_raw_uint8=True, cache_in_memory=True)

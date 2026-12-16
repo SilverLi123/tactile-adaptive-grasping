@@ -10,6 +10,7 @@ from tactile_grasping.data.grasp_dataset import (
     assign_episode_splits,
     build_processed_dataset,
     compute_action_stats,
+    compute_force_stats,
     compute_sample_weights,
     list_local_episodes,
 )
@@ -66,6 +67,7 @@ __all__ = [
     "compute_action_deltas",
     "compute_action_stats",
     "compute_contact_force",
+    "compute_force_stats",
     "compute_sample_weights",
     "download_tacverse_sample",
     "extract_hand_trajectory",
