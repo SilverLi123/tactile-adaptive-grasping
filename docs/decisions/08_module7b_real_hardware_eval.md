@@ -15,11 +15,15 @@ Module 7B 将 Module 7A 的通用闭环控制层（`ClosedLoopGraspController`�
 1. **视触觉图像色彩与朝向对齐（极其关键）**：
    - `xensesdk` 的 `OutputType.Rectify` 默认返回 **`(700, 400, 3)` 竖屏 BGR**，而 TacVerse 训练数据为 **`(400, 700, 3)` 横屏 RGB**（缩放至 `128×224`）。
    - `preprocess_xense_rectify()` 默认开启 `bgr_to_rgb=True` 与 `image_rotate="auto_ccw90"`（自动将 `H > W` 竖图逆时针旋转 90° 对齐横屏），并通过 `--check-sensors` 输出 `sensor_check.png` 供上机前 10 秒肉眼确认左右指编号与图像朝向（若左右相反可加 `--swap-fingers`，若方向倒置可切 `--image-rotate auto_cw90` 或 `180`）。
-2. **四级渐进安全机制**：
-   - **L0 固件兜底**：堵转保护、温控、RS00/EL05 力矩上限由 `ImpedanceConfig.for_spec()` 与夹爪 MCU 固件强制执行。
-   - **L1 软件安全护栏（真机默认开启）**：`max_close_step=0.015`、`pos_min=0.02 / pos_max=0.98`、`soft_force_limit=4.0`（阻断继续闭合）、`hard_force_limit=6.0`（主动微张卸力），配合 `commanded` 锚点防阻抗保力掉零。
-   - **L2 丢帧容错与断连停机**：单帧 `None` 自动复用上一有效帧；连续失败达到 `max_consecutive_read_errors=5` 立即抛出异常安全退出并释锁。
-   - **L3 优雅退出与平滑释爪**：`Ctrl-C` 或任意异常触发 `finally` 平滑张开至 `--initial-open`、`stop()`、`motor.disable()` 并释放双指传感器句柄。
+2. **四级渐进安全机制（含代码审查安全加固）**：
+   - **L0 固件兜底**：堵转保护、温控、RS00/EL05 力矩上限由 `ImpedanceConfig.for_spec()` 与夹爪 MCU 固件强制执行；自动设备发现严禁回退到 `Leader` 设备，只允许显式匹配 `Follower/Slave`。
+   - **L1 软件安全护栏与三层 `NaN/Inf` 拦截（真机默认开启）**：
+     - 传感器接入层、历史缓冲层、`SafetyGuard` 三层全部校验 `np.isfinite`，杜绝 IEEE-754 下 `NaN >= soft_force_limit` 返回 `False` 绕过护栏；
+     - `extract_snapshot_position()` 拒绝明显超出归一化 `[0, 1]` 的原始读数（如未转换的 mm 单位），防止静默裁剪为全开；
+     - 过力护栏默认开启（`max_close_step=0.015`、`pos_min=0.02 / pos_max=0.98`、`soft_force_limit=4.0`、`hard_force_limit=6.0`），配合 `commanded` 锚点防阻抗保力掉零。
+   - **L2 丢帧即刻锁停与断连中止**：一旦发生读帧失败或非有限力值，后端将观测标记为 `is_stale=True`；`ClosedLoopGraspController` 与 `SafetyGuard` 立即将本步增量清零（`stale_obs_hold`，**绝不在盲帧上继续闭合**），且默认连续失败 `3` 帧（`<= 100 ms`）即硬中止。
+   - **L3 异常退出零动作急停**：`XenseHardwareBackend.__exit__` 在异常退出时强制以 `emergency=True` 进入清理（**绝不发送自动张开指令**，直接 `stop() → motor.disable() → close() → release()`）；`run_real_grasp.py` 捕获 `Ctrl-C` / 异常后先停闭不动，由操作员托住物体后再手动决定是否输入 `o` 缓慢张开。
+   - **L4 上机自检与 30 Hz 实时监控**：`check` 命令内置只读 `probe_xense_sdk_compatibility()` 探针、6 维力与 `[0, 1]` 开度范围核验；`dry` / `run` 自动并排打印模型训练期 `force_mean / force_std` 与端到端单步总耗时 `loop_ms (mean / p95 / max)` 及 30 Hz 超时计数。
 
 - **硬件配置与预设（`src/tactile_grasping/control/presets.py`）**：将固定硬件参数持久化至 `configs/real_hardware.yaml`（`--config` / `init` 向导），自动扫描 `outputs/runs/**/best.pt` 读取模型架构元信息，并内置 6 类常见刚度物体预设与推荐力护栏。
 - **同步诊断采集（`DiagnosticRecorder`）**：开启诊断采集后（默认开启，支持 `--record-data / --no-record-data` 或交互开关），每轮自动保存：

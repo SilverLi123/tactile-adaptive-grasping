@@ -61,19 +61,46 @@ class SafetyGuard:
         w_cmd_prev: float,
         raw_delta_w: float,
         contact_force: float,
+        *,
+        is_stale: bool = False,
     ) -> GripperCommand:
         """Transform a raw delta_w into a bounded, safe ``GripperCommand``."""
         cfg = self.config
         flags: list[str] = []
 
+        # L0: Guard against NaN / Inf in state or contact force (IEEE-754 NaN >= limit is False!)
+        if not (
+            np.isfinite(w_measured)
+            and np.isfinite(w_cmd_prev)
+            and np.isfinite(contact_force)
+        ):
+            fallback = (
+                w_cmd_prev
+                if np.isfinite(w_cmd_prev)
+                else (w_measured if np.isfinite(w_measured) else cfg.pos_max)
+            )
+            safe_target = float(np.clip(fallback, cfg.pos_min, cfg.pos_max))
+            safe_raw = float(raw_delta_w) if np.isfinite(raw_delta_w) else 0.0
+            return GripperCommand(
+                target_pos=safe_target,
+                raw_delta_w=safe_raw,
+                applied_delta_w=0.0,
+                safety_flags=("non_finite_state_hold",),
+            )
+
         if not np.isfinite(raw_delta_w):
             raw_delta_w = 0.0
             flags.append("non_finite_zeroed")
 
-        # L1: Per-step velocity / increment clamp
-        delta = float(np.clip(raw_delta_w, -cfg.max_close_step, cfg.max_open_step))
-        if abs(delta - raw_delta_w) > 1e-12:
-            flags.append("clamped_step")
+        # L0b: Never continue closing on a stale/dropped sensor frame — hold current target
+        if is_stale:
+            delta = 0.0
+            flags.append("stale_obs_hold")
+        else:
+            # L1: Per-step velocity / increment clamp
+            delta = float(np.clip(raw_delta_w, -cfg.max_close_step, cfg.max_open_step))
+            if abs(delta - raw_delta_w) > 1e-12:
+                flags.append("clamped_step")
 
         # L2: Over-force protection (can be disabled for pure policy benchmarking)
         if cfg.enable_force_guard:

@@ -24,6 +24,7 @@ class GripperObservation:
     force_right: np.ndarray
     tactile_left: np.ndarray | None = None
     tactile_right: np.ndarray | None = None
+    is_stale: bool = False
 
     def __post_init__(self) -> None:
         fl = np.asarray(self.force_left, dtype=np.float32)

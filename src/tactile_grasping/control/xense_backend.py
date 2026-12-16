@@ -30,9 +30,9 @@ class XenseHardwareConfig:
     dry_run: bool = False                  # Never enable motor or send_target when True
     sensor_only: bool = False              # Skip FollowerGripper connection (for tactile-only checks)
     fallback_aperture: float = 0.85        # Used only when sensor_only=True
-    open_on_close: bool = False            # Smoothly open gripper before disabling motor on close()
+    open_on_close: bool = False            # Smoothly open gripper ONLY on normal (non-emergency) close
     open_on_close_target: float = 0.85
-    max_consecutive_read_errors: int = 5
+    max_consecutive_read_errors: int = 3   # <= 100 ms at 30 Hz before hard abort
 
     def validate(self) -> None:
         if self.side not in ("left", "right"):
@@ -85,6 +85,11 @@ def extract_snapshot_position(snapshot: Any) -> float:
             pos = float(val)
             if not np.isfinite(pos):
                 raise RuntimeError(f"Non-finite gripper position received from snapshot: {pos}")
+            if pos < -0.15 or pos > 1.15:
+                raise RuntimeError(
+                    f"Gripper snapshot position={pos:.4f} is outside normalized [0, 1] range. "
+                    "Verify SDK unit convention (normalized [0,1] vs mm/rad) before running."
+                )
             return float(np.clip(pos, 0.0, 1.0))
     raise AttributeError(
         "Could not find a position attribute ('position', 'measured_position', 'pos') "
@@ -115,6 +120,62 @@ def _import_xense_sensor(sensor_cls: Any | None = None) -> Any:
             "Official Xense tactile SDK ('xensesdk') is not installed. "
             "Install with `pip install xensesdk` on the control host."
         ) from exc
+
+
+def probe_xense_sdk_compatibility(
+    *,
+    taccap_module: Any | None = None,
+    sensor_cls: Any | None = None,
+) -> dict[str, Any]:
+    """Zero-motion read-only check of installed xense.taccap and xensesdk API symbols."""
+    report: dict[str, Any] = {"taccap": {}, "xensesdk": {}, "compatible": True, "missing": []}
+
+    try:
+        taccap = _import_taccap(taccap_module)
+        report["taccap"]["installed"] = True
+        report["taccap"]["version"] = str(getattr(taccap, "__version__", "unknown"))
+        for sym in ("scan_grippers", "FollowerGripper", "ImpedanceConfig", "ImpedanceController"):
+            present = hasattr(taccap, sym)
+            report["taccap"][sym] = present
+            if not present:
+                report["compatible"] = False
+                report["missing"].append(f"xense.taccap.{sym}")
+        imp_cfg = getattr(taccap, "ImpedanceConfig", None)
+        has_for_spec = imp_cfg is not None and hasattr(imp_cfg, "for_spec")
+        report["taccap"]["ImpedanceConfig.for_spec"] = has_for_spec
+        if not has_for_spec:
+            report["compatible"] = False
+            report["missing"].append("xense.taccap.ImpedanceConfig.for_spec")
+    except ImportError as exc:
+        report["taccap"]["installed"] = False
+        report["taccap"]["error"] = str(exc)
+        report["compatible"] = False
+        report["missing"].append("xense.taccap")
+
+    try:
+        s_cls = _import_xense_sensor(sensor_cls)
+        report["xensesdk"]["installed"] = True
+        report["xensesdk"]["Sensor.create"] = hasattr(s_cls, "create")
+        out_type = getattr(s_cls, "OutputType", None)
+        has_rectify = out_type is not None and hasattr(out_type, "Rectify")
+        has_force = out_type is not None and hasattr(out_type, "ForceResultant")
+        report["xensesdk"]["OutputType.Rectify"] = has_rectify
+        report["xensesdk"]["OutputType.ForceResultant"] = has_force
+        if not (hasattr(s_cls, "create") and has_rectify and has_force):
+            report["compatible"] = False
+            if not hasattr(s_cls, "create"):
+                report["missing"].append("xensesdk.Sensor.create")
+            if not has_rectify:
+                report["missing"].append("xensesdk.Sensor.OutputType.Rectify")
+            if not has_force:
+                report["missing"].append("xensesdk.Sensor.OutputType.ForceResultant")
+    except ImportError as exc:
+        report["xensesdk"]["installed"] = False
+        report["xensesdk"]["error"] = str(exc)
+        report["compatible"] = False
+        report["missing"].append("xensesdk")
+
+    return report
 
 
 def scan_available_grippers(taccap_module: Any | None = None) -> list[dict[str, str]]:
@@ -181,7 +242,7 @@ class XenseHardwareBackend:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.close()
+        self.close(emergency=(exc_type is not None))
 
     def _resolve_follower_device(self, taccap: Any) -> str:
         if self.config.mcu_device:
@@ -192,26 +253,26 @@ class XenseHardwareBackend:
         if not candidates:
             raise RuntimeError("No XTac-UMI G1 grippers detected by xense.taccap.scan_grippers().")
 
-        # Prefer exact match on both follower role and requested side
+        # Strict Follower/Slave match on requested side — NEVER fall back to a Leader device!
         for info in candidates:
             side_name = getattr(getattr(info, "side", None), "name", str(info.side)).lower()
             role_name = getattr(getattr(info, "role", None), "name", str(info.role)).lower()
-            if side_name == target_side and "leader" not in role_name:
-                return str(info.mcu_device)
-
-        # Fallback: exact side match
-        for info in candidates:
-            side_name = getattr(getattr(info, "side", None), "name", str(info.side)).lower()
-            if side_name == target_side:
+            is_follower = ("follower" in role_name or "slave" in role_name) and (
+                "leader" not in role_name and "master" not in role_name
+            )
+            if side_name == target_side and is_follower:
                 return str(info.mcu_device)
 
         available = [
             f"{getattr(getattr(i, 'side', None), 'name', i.side)}/"
-            f"{getattr(getattr(i, 'role', None), 'name', i.role)}@{i.mcu_device}"
+            f"{getattr(getattr(i, 'role', None), 'name', i.role)}"
+            f"(sn={getattr(i, 'firmware_sn', '')})@{i.mcu_device}"
             for i in candidates
         ]
         raise RuntimeError(
-            f"Could not find a '{self.config.side}' follower gripper. Detected: {available}"
+            f"No Follower/Slave gripper found on side='{self.config.side}'. "
+            f"Refusing to fall back to non-Follower devices. Detected: {available}. "
+            "Check physical connections or pass an explicit mcu_device."
         )
 
     def connect(self) -> None:
@@ -277,11 +338,12 @@ class XenseHardwareBackend:
             raw_force = res[0] if isinstance(res, tuple) else res
             img = None
 
-        force = (
-            np.asarray(raw_force, dtype=np.float32).reshape(6)
-            if raw_force is not None
-            else None
-        )
+        if raw_force is None:
+            force = None
+        else:
+            force = np.asarray(raw_force, dtype=np.float32).reshape(6)
+            if not np.all(np.isfinite(force)):
+                raise ValueError(f"Non-finite 6D ForceResultant received from xensesdk: {force}")
         return img, force
 
     def _read_gripper_pos(self) -> float:
@@ -333,6 +395,7 @@ class XenseHardwareBackend:
                 self._last_obs is not None
                 and self._consecutive_errors < self.config.max_consecutive_read_errors
             ):
+                # Mark is_stale=True so SafetyGuard & controller HOLD still and NEVER close blindly
                 return GripperObservation(
                     timestamp=now,
                     gripper_pos=self._last_obs.gripper_pos,
@@ -348,6 +411,7 @@ class XenseHardwareBackend:
                         if self._last_obs.tactile_right is not None
                         else None
                     ),
+                    is_stale=True,
                 )
             raise RuntimeError(
                 f"XenseHardwareBackend failed {self._consecutive_errors} consecutive sensor reads."
@@ -395,9 +459,18 @@ class XenseHardwareBackend:
     def step(self) -> None:
         """No-op on real hardware; wall-clock pacing is managed by ClosedLoopGraspController."""
 
-    def close(self) -> None:
-        """Safely stop controller, optionally open, disable motor, and release all hardware handles."""
-        if self._connected and self.config.open_on_close and not self.config.dry_run:
+    def close(self, *, emergency: bool = False) -> None:
+        """Safely stop controller, disable motor, and release all hardware handles.
+
+        When ``emergency=True`` (automatically set on exception exit), NO motion command
+        (such as ``move_smooth``) is ever transmitted.
+        """
+        if (
+            not emergency
+            and self._connected
+            and self.config.open_on_close
+            and not self.config.dry_run
+        ):
             try:
                 self.move_smooth(self.config.open_on_close_target, duration_s=0.6)
             except Exception:

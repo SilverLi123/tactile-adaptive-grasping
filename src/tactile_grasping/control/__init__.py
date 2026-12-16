@@ -58,6 +58,7 @@ from tactile_grasping.control.xense_backend import (
     XenseHardwareConfig,
     extract_snapshot_position,
     preprocess_xense_rectify,
+    probe_xense_sdk_compatibility,
     scan_available_grippers,
 )
 
@@ -103,6 +104,7 @@ __all__ = [
     "load_hardware_profile",
     "load_trial_records",
     "preprocess_xense_rectify",
+    "probe_xense_sdk_compatibility",
     "resolve_model_spec",
     "save_hardware_profile",
     "save_sensor_check_figure",

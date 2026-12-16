@@ -21,6 +21,8 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
+
 from tactile_grasping.control import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_RUNS_DIR,
@@ -45,6 +47,7 @@ from tactile_grasping.control import (
     generate_real_eval_report,
     load_hardware_profile,
     load_trial_records,
+    probe_xense_sdk_compatibility,
     resolve_model_spec,
     save_hardware_profile,
     save_sensor_check_figure,
@@ -194,6 +197,15 @@ def _cmd_init_config(config_path: Path) -> RealHardwareProfile:
 
 
 def _cmd_check_sensors(profile: RealHardwareProfile, sensor_only: bool = False) -> None:
+    print("\n=== [1/2] 只读 SDK 兼容性自检 ===")
+    compat = probe_xense_sdk_compatibility()
+    print(f"  xense.taccap: {compat['taccap']}")
+    print(f"  xensesdk    : {compat['xensesdk']}")
+    if not compat["compatible"]:
+        print(f"  [!] 检测到缺失或版本不兼容符号: {compat['missing']}")
+        if not sensor_only:
+            return
+
     hw_cfg = XenseHardwareConfig(
         side=profile.side,
         mcu_device=profile.mcu_device,
@@ -206,24 +218,42 @@ def _cmd_check_sensors(profile: RealHardwareProfile, sensor_only: bool = False) 
         dry_run=True,
         sensor_only=sensor_only,
     )
-    print("\n正在进行只读传感器核验（电机不上电）...")
+    print("\n=== [2/2] 只读传感器、开度映射与 30Hz 读帧耗时核验（电机不上电）===")
     with XenseHardwareBackend(hw_cfg) as backend:
-        t0 = time.monotonic()
         last_obs = None
+        read_ms_list: list[float] = []
+        w_list: list[float] = []
         for idx in range(30):
+            t_read = time.perf_counter()
             obs = backend.get_observation()
+            read_ms_list.append((time.perf_counter() - t_read) * 1000.0)
+            w_list.append(obs.gripper_pos)
             last_obs = obs
             if idx % 10 == 0 or idx == 29:
                 sl = obs.tactile_left.shape if obs.tactile_left is not None else None
                 sr = obs.tactile_right.shape if obs.tactile_right is not None else None
+                fl_str = ",".join(f"{v:+.2f}" for v in obs.force_left[:3])
+                fr_str = ",".join(f"{v:+.2f}" for v in obs.force_right[:3])
                 print(
                     f"  [帧 {idx + 1:2d}/30] w={obs.gripper_pos:.3f} | "
-                    f"|F_L|={obs.left_force_mag:.3f} |F_R|={obs.right_force_mag:.3f} | "
-                    f"img_L={sl} img_R={sr}"
+                    f"F_L=[{fl_str}] (|{obs.left_force_mag:.2f}|) | "
+                    f"F_R=[{fr_str}] (|{obs.right_force_mag:.2f}|) | "
+                    f"img={sl}/{sr} | read={read_ms_list[-1]:.1f}ms"
                 )
             time.sleep(1.0 / profile.control_hz)
-        elapsed = max(time.monotonic() - t0, 1e-6)
-        print(f"实测采集帧率: {30.0 / elapsed:.1f} Hz")
+
+        r_arr = np.array(read_ms_list, dtype=np.float64)
+        budget_ms = 1000.0 / profile.control_hz
+        p95_ms = float(np.percentile(r_arr, 95))
+        print(
+            f"开度观测范围: [{min(w_list):.4f}, {max(w_list):.4f}]（应位于归一化 [0=全闭, 1=全开]）"
+        )
+        print(
+            f"单帧传感器读取耗时: mean={r_arr.mean():.1f}ms | p95={p95_ms:.1f}ms | "
+            f"max={r_arr.max():.1f}ms（30Hz 周期预算 {budget_ms:.1f}ms）"
+        )
+        if p95_ms > budget_ms * 0.7:
+            print("  [WARN] 传感器读帧耗时接近 30Hz 预算，建议力模型关闭读图或降低控制频率。")
         if last_obs is not None:
             fig_path = save_sensor_check_figure(
                 last_obs, Path(profile.output_dir) / "preflight" / "sensor_check.png"
@@ -284,6 +314,13 @@ def _execute_trial_batch(
         f"({safety_cfg.soft_force_limit}/{safety_cfg.hard_force_limit}) | "
         f"诊断采集: {'ON' if record_diagnostics else 'OFF'}"
     )
+    if isinstance(policy, LearnedPolicyAdapter) and policy.policy.config.uses_force:
+        f_mean = policy.policy.force_mean.detach().cpu().numpy()
+        f_std = policy.policy.force_std.detach().cpu().numpy()
+        print(
+            f"    [力尺度对照] 模型训练期 force_std(L xyz)={np.round(f_std[:3], 3)}, "
+            f"(R xyz)={np.round(f_std[6:9], 3)} | force_mean(L xyz)={np.round(f_mean[:3], 3)}"
+        )
 
     for trial_idx in range(1, trials + 1):
         trial_id = (
@@ -356,12 +393,39 @@ def _execute_trial_batch(
 
             controller.trace.final_state = "COMPLETED"
         except KeyboardInterrupt:
-            print("\n  [!] 捕获中断，立即安全释爪。")
+            print("\n  [!] 捕获 Ctrl-C：已立即停止闭环（未自动张开，防止凌空摔碎物体）。")
             controller.trace.final_state = "ABORTED"
             aborted = True
-        finally:
-            if not dry_run:
+        except Exception as exc:
+            print(f"\n  [!] 运行异常中止（未自动张开）: {exc}")
+            controller.trace.final_state = "ABORTED"
+            aborted = True
+
+        # Only auto-open on normal completion; on abort let operator catch object first!
+        if not dry_run:
+            if not aborted:
                 backend.move_smooth(profile.initial_open, duration_s=0.8, hz=profile.control_hz)
+            else:
+                try:
+                    rel = input("  请先托住物体：输入 o 缓慢张开，或直接回车跳过张开: ").strip().lower()
+                    if rel == "o":
+                        backend.move_smooth(profile.initial_open, duration_s=1.0, hz=profile.control_hz)
+                except KeyboardInterrupt:
+                    print("\n  跳过张开，准备直接失能退出。")
+
+        arr = controller.trace.to_arrays()
+        if arr["loop_ms"].size > 0:
+            budget_ms = 1000.0 / profile.control_hz
+            overruns = int(np.sum(arr["loop_ms"] > budget_ms))
+            p95_loop = float(np.percentile(arr["loop_ms"], 95))
+            stale_cnt = sum(1 for r in controller.trace.records if r.is_stale)
+            print(
+                f"  [实时性统计] loop_ms mean={arr['loop_ms'].mean():.1f} | p95={p95_loop:.1f} | "
+                f"max={arr['loop_ms'].max():.1f} | overruns(>{budget_ms:.1f}ms)={overruns}/{arr['loop_ms'].size} | "
+                f"stale_holds={stale_cnt}"
+            )
+            if overruns > 0:
+                print("  [WARN] 检测到端到端单步超过 30Hz 周期，建议切 CUDA 推理或适当降低 --hz。")
 
         trace_path = controller.trace.save_npz(output_dir / "traces" / f"{trial_id}.npz")
         plot_path = save_trial_plot(
@@ -516,7 +580,7 @@ def _run_interactive_session(
         bgr_to_rgb=profile.bgr_to_rgb,
         image_rotate=profile.image_rotate,
         dry_run=dry_run,
-        open_on_close=not dry_run,
+        open_on_close=False,
         open_on_close_target=profile.initial_open,
     )
 

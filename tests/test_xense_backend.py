@@ -21,18 +21,24 @@ from tactile_grasping.control import (
     ControlConfig,
     DiagnosticRecorder,
     ForceThresholdPolicy,
+    GripperObservation,
     LearnedPolicyAdapter,
+    ObservationHistoryBuffer,
+    OpenLoopClosePolicy,
     RealHardwareProfile,
     SafetyConfig,
+    SafetyGuard,
     XenseHardwareBackend,
     XenseHardwareConfig,
     append_trial_record,
     build_trial_record,
     discover_policies,
+    extract_snapshot_position,
     generate_real_eval_report,
     load_hardware_profile,
     load_trial_records,
     preprocess_xense_rectify,
+    probe_xense_sdk_compatibility,
     resolve_model_spec,
     save_hardware_profile,
     save_sensor_check_figure,
@@ -546,3 +552,126 @@ def test_diagnostic_recorder_saves_module3_compatible_npz_and_keyframes(tmp_path
 
     kf_png = recorder.save_keyframes(tmp_path / "trial_keyframes.png", title="Mock Diagnostic")
     assert kf_png is not None and kf_png.exists()
+
+
+def test_stale_frame_blocks_closing_and_marks_stale_obs_hold() -> None:
+    _FakeXenseSensor.created_instances.clear()
+    taccap = _make_fake_taccap()
+    cfg = XenseHardwareConfig(
+        side="right",
+        left_sensor_id="L",
+        right_sensor_id="R",
+        read_tactile_images=False,
+        dry_run=False,
+        max_consecutive_read_errors=3,
+    )
+    policy = OpenLoopClosePolicy(target_pos=0.10, close_step=0.015)
+    ctrl_cfg = ControlConfig(realtime=False, calibration_frames=2, max_steps=10)
+
+    with XenseHardwareBackend(cfg, taccap_module=taccap, sensor_cls=_FakeXenseSensor) as backend:
+        ctrl = ClosedLoopGraspController(backend=backend, policy=policy, config=ctrl_cfg)
+        ctrl.reset()
+        ctrl.calibrate()
+        rec0 = ctrl.step_once()
+        assert not rec0.is_stale
+        assert rec0.applied_delta_w < 0.0
+        target_before_drop = rec0.target_pos
+
+        # Drop 2 frames -> backend marks is_stale=True, controller MUST HOLD target (zero closing!)
+        _FakeXenseSensor.created_instances[0].fail_next_n = 2
+        rec_stale1 = ctrl.step_once()
+        rec_stale2 = ctrl.step_once()
+        assert rec_stale1.is_stale and rec_stale2.is_stale
+        assert "stale_obs_hold" in rec_stale1.safety_flags
+        assert rec_stale1.applied_delta_w == pytest.approx(0.0)
+        assert rec_stale1.target_pos == pytest.approx(target_before_drop)
+        assert rec_stale2.target_pos == pytest.approx(target_before_drop)
+
+
+def test_nan_and_inf_force_guards_across_all_three_layers() -> None:
+    # Layer 3: SafetyGuard must NEVER let NaN contact_force silently bypass soft/hard limits
+    guard = SafetyGuard(SafetyConfig(enable_force_guard=True, soft_force_limit=3.0, hard_force_limit=5.0))
+    cmd_nan = guard.apply(w_measured=0.50, w_cmd_prev=0.49, raw_delta_w=-0.01, contact_force=float("nan"))
+    assert "non_finite_state_hold" in cmd_nan.safety_flags
+    assert cmd_nan.applied_delta_w == pytest.approx(0.0)
+    assert cmd_nan.target_pos == pytest.approx(0.49)
+
+    # Layer 2: ObservationHistoryBuffer rejects NaN/Inf in calibrate() and push()
+    buf = ObservationHistoryBuffer(history_len=4, use_tactile=False)
+    bad_obs = GripperObservation(
+        timestamp=0.0,
+        gripper_pos=0.8,
+        force_left=np.array([np.nan, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        force_right=np.zeros(6, dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="Non-finite"):
+        buf.calibrate([bad_obs])
+    with pytest.raises(ValueError, match="Non-finite"):
+        buf.push(bad_obs)
+
+    # Layer 1: XenseHardwareBackend catches NaN from xensesdk -> stale hold -> hard abort at limit
+    _FakeXenseSensor.created_instances.clear()
+    taccap = _make_fake_taccap()
+    cfg = XenseHardwareConfig(
+        side="right", left_sensor_id="L", right_sensor_id="R", read_tactile_images=False, dry_run=True, max_consecutive_read_errors=2
+    )
+    with XenseHardwareBackend(cfg, taccap_module=taccap, sensor_cls=_FakeXenseSensor) as backend:
+        obs_ok = backend.get_observation()
+        assert not obs_ok.is_stale
+        _FakeXenseSensor.created_instances[0].base_force[0] = np.nan
+        obs_stale = backend.get_observation()
+        assert obs_stale.is_stale
+        assert np.all(np.isfinite(obs_stale.force_left))
+        with pytest.raises(RuntimeError, match="2 consecutive sensor reads"):
+            backend.get_observation()
+
+
+def test_discovery_refuses_leader_fallback_and_rejects_non_normalized_units() -> None:
+    _FakeXenseSensor.created_instances.clear()
+    taccap = _make_fake_taccap()
+    # Left side only has a Leader in _make_fake_taccap() -> MUST NOT fall back to Leader!
+    cfg = XenseHardwareConfig(side="left", left_sensor_id="L", right_sensor_id="R", dry_run=True)
+    with pytest.raises(RuntimeError, match="Refusing to fall back to non-Follower"):
+        with XenseHardwareBackend(cfg, taccap_module=taccap, sensor_cls=_FakeXenseSensor):
+            pass
+
+    # Non-normalized aperture (e.g. 45 mm instead of [0, 1]) must raise loudly
+    with pytest.raises(RuntimeError, match="outside normalized"):
+        extract_snapshot_position(SimpleNamespace(position=45.0))
+
+
+def test_emergency_exit_never_sends_open_motion_command() -> None:
+    _FakeXenseSensor.created_instances.clear()
+    taccap = _make_fake_taccap()
+    cfg = XenseHardwareConfig(
+        side="right",
+        left_sensor_id="L",
+        right_sensor_id="R",
+        read_tactile_images=False,
+        dry_run=False,
+        open_on_close=True,  # Even if open_on_close=True, exception exit MUST NOT send targets!
+    )
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        with XenseHardwareBackend(cfg, taccap_module=taccap, sensor_cls=_FakeXenseSensor) as backend:
+            backend.send_target(0.50)
+            raise RuntimeError("simulated crash")
+
+    ctrl = taccap._holders["controllers"][0]
+    follower = taccap._holders["followers"][0]
+    # Only the single pre-crash 0.50 target was ever sent; zero open_on_close commands!
+    assert ctrl.targets == [pytest.approx(0.50)]
+    assert ctrl.stopped
+    assert follower.motor.disable_calls == 1
+    assert follower.closed
+
+
+def test_probe_xense_sdk_compatibility_reports_ok_and_missing_symbols() -> None:
+    taccap = _make_fake_taccap()
+    ok = probe_xense_sdk_compatibility(taccap_module=taccap, sensor_cls=_FakeXenseSensor)
+    assert ok["compatible"] is True
+    assert ok["missing"] == []
+
+    broken_taccap = SimpleNamespace(scan_grippers=lambda: [])
+    bad = probe_xense_sdk_compatibility(taccap_module=broken_taccap, sensor_cls=_FakeXenseSensor)
+    assert bad["compatible"] is False
+    assert "xense.taccap.FollowerGripper" in bad["missing"]

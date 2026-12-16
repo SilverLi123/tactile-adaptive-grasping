@@ -123,6 +123,13 @@ class ObservationHistoryBuffer:
         """Estimate static force bias and unloaded reference images from idle samples."""
         if not samples:
             return
+        for s in samples:
+            if (
+                not np.isfinite(s.gripper_pos)
+                or not np.all(np.isfinite(s.force_left))
+                or not np.all(np.isfinite(s.force_right))
+            ):
+                raise ValueError("Non-finite gripper_pos or force sample encountered during calibration.")
         fl = np.stack([s.force_left for s in samples], axis=0)
         fr = np.stack([s.force_right for s in samples], axis=0)
         self.force_bias_left = np.median(fl, axis=0).astype(np.float32)
@@ -136,6 +143,12 @@ class ObservationHistoryBuffer:
 
     def push(self, obs: GripperObservation) -> ObservationWindow:
         """Calibrate one observation, append to the history ring buffer, and return window."""
+        if (
+            not np.isfinite(obs.gripper_pos)
+            or not np.all(np.isfinite(obs.force_left))
+            or not np.all(np.isfinite(obs.force_right))
+        ):
+            raise ValueError("Non-finite gripper_pos or force observation received.")
         f_left = (obs.force_left - self.force_bias_left).astype(np.float32)
         f_right = (obs.force_right - self.force_bias_right).astype(np.float32)
         f_12 = np.concatenate([f_left, f_right], axis=0)
@@ -212,6 +225,8 @@ class ControlStepRecord:
     safety_flags: tuple[str, ...]
     inference_ms: float
     raw_chunk: np.ndarray | None = None
+    loop_ms: float = 0.0
+    is_stale: bool = False
 
 
 @dataclass
@@ -241,6 +256,7 @@ class ControlTrace:
                 "right_force_mag": np.zeros(0, dtype=np.float32),
                 "force_12d": np.zeros((0, 12), dtype=np.float32),
                 "inference_ms": np.zeros(0, dtype=np.float32),
+                "loop_ms": np.zeros(0, dtype=np.float32),
             }
         return {
             "step": np.array([r.step for r in self.records], dtype=np.int32),
@@ -254,6 +270,7 @@ class ControlTrace:
             "right_force_mag": np.array([r.right_force_mag for r in self.records], dtype=np.float32),
             "force_12d": np.stack([r.force_12d for r in self.records], axis=0).astype(np.float32),
             "inference_ms": np.array([r.inference_ms for r in self.records], dtype=np.float32),
+            "loop_ms": np.array([r.loop_ms for r in self.records], dtype=np.float32),
         }
 
     def save_npz(self, path: str | Path) -> Path:
@@ -356,6 +373,7 @@ class ClosedLoopGraspController:
         if self.state in ("IDLE", "CALIBRATING"):
             self.calibrate()
 
+        t_tick_start = time.perf_counter()
         obs = self.backend.get_observation()
         self.last_observation = obs
         window = self.history.push(obs)
@@ -363,7 +381,7 @@ class ClosedLoopGraspController:
         if self.last_target_pos is None:
             self.last_target_pos = obs.gripper_pos
 
-        if window.contact_force >= self.config.approach_contact_threshold:
+        if not obs.is_stale and window.contact_force >= self.config.approach_contact_threshold:
             self._has_contacted = True
 
         use_assist = (
@@ -371,7 +389,9 @@ class ClosedLoopGraspController:
         )
 
         t0 = time.perf_counter()
-        if use_assist:
+        if obs.is_stale:
+            raw_chunk = np.zeros(self.policy.horizon, dtype=np.float32)
+        elif use_assist:
             raw_chunk = -self.config.approach_close_step * np.arange(
                 1, self.policy.horizon + 1, dtype=np.float32
             )
@@ -387,21 +407,28 @@ class ClosedLoopGraspController:
             if self.config.safety.anchor_mode == "measured"
             else self.last_target_pos
         )
-        agg_delta = self.aggregator.update(self.step_count, anchor_pos, raw_chunk)
+        agg_delta = (
+            0.0
+            if obs.is_stale
+            else self.aggregator.update(self.step_count, anchor_pos, raw_chunk)
+        )
         cmd: GripperCommand = self.safety.apply(
             w_measured=obs.gripper_pos,
             w_cmd_prev=self.last_target_pos,
             raw_delta_w=agg_delta,
             contact_force=window.contact_force,
+            is_stale=obs.is_stale,
         )
 
         self.backend.send_target(cmd.target_pos)
         self.backend.step()
         self.last_target_pos = cmd.target_pos
+        loop_ms = (time.perf_counter() - t_tick_start) * 1000.0
 
-        # Track grasp convergence -> HOLDING state
+        # Track grasp convergence -> HOLDING state (never settle on stale frames)
         if (
-            window.contact_force >= self.config.settle_force_min
+            not obs.is_stale
+            and window.contact_force >= self.config.settle_force_min
             and abs(cmd.applied_delta_w) <= self.config.settle_delta_eps
         ):
             self._settled_streak += 1
@@ -430,6 +457,8 @@ class ClosedLoopGraspController:
             safety_flags=cmd.safety_flags,
             inference_ms=infer_ms,
             raw_chunk=np.asarray(raw_chunk, dtype=np.float32).copy(),
+            loop_ms=loop_ms,
+            is_stale=obs.is_stale,
         )
         self._trace.records.append(record)
         self.step_count += 1
