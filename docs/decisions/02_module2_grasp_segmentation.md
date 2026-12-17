@@ -1,124 +1,99 @@
-# Module 2 技术决策：抓取片段自动切分与动作标签
+# Module 2: Grasp Segmentation and Action Delta Labeling
 
-## 1. 双臂拆单手对称抽象
+## 1. Bimanual-to-Single-Hand Abstraction
 
-- TacVerse 原始轨迹为双臂记录（29 维状态与 4 路触觉传感器），但本阶段聚焦**单夹爪自适应抓取**。
-- `extract_hand_trajectory(episode, side)` 将左右手统一映射为同构的 `HandTrajectory`（左手夹爪索引 `9`，右手夹爪索引 `19`，各配对 2 路指尖 6 维合力与 2 路触觉视频），使每条双臂轨迹可复用为两条独立的单手训练样本。
+Raw TacVerse recordings are bimanual (29-D state and four tactile sensors), while this stage targets single-gripper adaptive grasping. `extract_hand_trajectory(episode, side)` maps either hand into an identical `HandTrajectory` structure (index `9` for left gripper, index `19` for right gripper, paired with its two 6-D force streams and two tactile video streams). Every bimanual episode therefore yields two independent single-hand training trajectories.
 
-## 2. 基于 6 维合力的零偏校准与滞回切分
+## 2. Force-Based Zero-Bias Calibration and Hysteresis Segmentation
 
-- **为什么用 `force_resultant` 切分，而不是仅用夹爪位置或图像差分？**
-  - 不同物体尺寸差异大（鸡蛋、面包、零件），且人在空手移动时也可能保持半闭姿态，仅看夹爪开合度无法判断“何时真正碰到物体”。
-  - 6 维合力直接由 Xense 传感器物理标定输出，对接触启停更敏感、抗光照/背景干扰更强。
-- **空载零偏校准**：
-  - 优先选取夹爪张开阶段（默认最高 15% 开合度且 `>= 0.70`）的 `[fx, fy, fz]` 中位数作为静态零偏，逐传感器扣除后再取双指净力模长最大值并做 5 帧（~0.17 s）滑动平均。
-- **滞回双阈值（Hysteresis）**：
-  - 使用 `force_on > force_off`（默认 `0.35 / 0.15`）避免接触力在阈值附近微小波动导致单次抓取被切碎；同时合并短间隙（`merge_gap_frames=10`）并滤除过短误碰（`min_contact_frames=15`）。
-- **前导闭合窗口（`pre_contact_frames=15`，约 0.5 s）**：
-  - 在接触起始帧之前主动保留约 0.5 秒的接近/闭合过程，让行为克隆策略能同时学到“接近闭合 → 接触减速 → 稳态保持”。
+Gripper aperture alone cannot indicate contact across objects of different sizes, and human operators often move empty-handed with the gripper partially closed. The Xense sensor's calibrated 6-D `force_resultant` responds directly to physical contact and is unaffected by lighting drift.
 
-## 3. 动作增量标签 $\Delta w$
+Segmentation works in three steps:
 
-- `compute_action_deltas(gripper_pos, horizon)` 计算未来 $k=1 \dots H$ 步的相对开合度变化量 $\Delta w_t = w_{t+k} - w_t$，与 UMI 相对动作表示一致，并天然兼容后续扩展到多步 Action Chunking。
+1. Unloaded zero-bias estimation: take the median `[fx, fy, fz]` over open-gripper frames (top 15% aperture and `>= 0.70`), subtract per sensor, take `max(left_norm, right_norm)`, and smooth with a 5-frame (~0.17 s) moving average.
+2. Hysteresis thresholding: require `force_on > force_off` (default `0.35 / 0.15`) so minor force ripples near the threshold do not fracture a single grasp. Gaps up to `merge_gap_frames = 10` are merged, and contacts shorter than `min_contact_frames = 15` are discarded.
+3. Pre-contact approach window: retain `pre_contact_frames = 15` (~0.5 s) before `contact_start` so the policy observes approach, braking, and steady holding in each segment.
+
+## 3. Relative Action Delta Labels
+
+`compute_action_deltas(gripper_pos, horizon)` computes relative future aperture increments $\Delta w_t = w_{t+k} - w_t$ for $k = 1 \dots H$. This matches UMI's relative action formulation and extends directly to multi-step action chunking.
 
 ---
 
-## 4. 全量实测验证结果（`TacVerse/xtac-umi-g1-place-egg-into-tray`, Episodes 0–9）
+## 4. Full-Dataset Verification (`TacVerse/xtac-umi-g1-place-egg-into-tray`, Episodes 0–9)
 
-在不修改核心算法的前提下，对本地全部 **10 条 episode（20 条单手轨迹，共 50,836 帧单手数据，30 fps）** 进行了全量可视化（`outputs/module2_segmentation/xtac-umi-g1-place-egg-into-tray_ep{0..9}_segments.png`）与定量诊断。
+All 10 episodes (20 single-hand trajectories, 50,836 single-hand frames at 30 fps) were segmented, plotted (`outputs/module2_segmentation/xtac-umi-g1-place-egg-into-tray_ep{0..9}_segments.png`), and quantitatively checked before refinement.
 
-### 4.1 总体切分统计（默认参数 `force_on=0.35, force_off=0.15`）
+### 4.1 Baseline Counts (`force_on = 0.35, force_off = 0.15`)
 
-- **状态-动作对齐**：全部 20 条轨迹上 `max|action[t] - state[t+1]| = 0.000000`，严格确认 `action[t]` 即下一帧目标状态。
-- **传感器零偏**：全部 20 条轨迹估计出的静态力零偏模长均 `<= 0.001`，说明 TacVerse 原始 `force_resultant` 已做基础归零。
-- **总切分段数**：共切出 **79 段**（接触帧 10,036 帧占 19.7%，加前后缓冲共 11,612 帧占 22.8%）：
-  - **65 段物体/鸡蛋类抓取**（`min_gripper_pos` 在 `[0.22, 0.31]`，持续 3.3–7.3 s，峰值力 `2.6–12.8`；覆盖了全部 10 条轨迹中每条 6 个鸡蛋 = 60 次主抓取，外加少量二次重抓/单指触碰）；
-  - **14 段薄盖捏合片段**（`min_gripper_pos` 在 `[0.01, 0.06]`，持续 0.5–2.7 s，峰值力 `0.54–3.55`，对应合上蛋盒盖子边沿）；
-  - **0 段大开合度误切**（`min_gripper_pos > 0.45` 为 0）。
+- State-action alignment: `max|action[t] - state[t+1]| = 0.000000` across all 20 trajectories, confirming `action[t]` is the next-frame state target.
+- Sensor zero-bias: estimated static force bias norm is `<= 0.001` on all 20 trajectories.
+- Segments extracted: 79 total (10,036 contact frames = 19.7%; 11,612 padded frames = 22.8%):
+  - 65 object/egg grasps (`min_gripper_pos` in `[0.22, 0.31]`, duration 3.3–7.3 s, peak force `2.6–12.8`), covering all 60 primary egg grasps (6 eggs per episode) plus a few regrasps and single-finger touches.
+  - 14 thin lid-pinch segments (`min_gripper_pos` in `[0.01, 0.06]`, duration 0.5–2.7 s, peak force `0.54–3.55`) from closing the carton lid.
+  - 0 wide-open false positives (`min_gripper_pos > 0.45`).
 
-### 4.2 阈值敏感性分析
+### 4.2 Threshold Sensitivity
 
-| `(force_on, force_off)` | 总段数 | 总接触帧 | 相对默认起始/结束平均偏移（帧） | 段数发生变化的轨迹 |
+| `(force_on, force_off)` | Segments | Contact Frames | Mean Start / End Shift vs Default (frames) | Trajectories Changed |
 |---|---:|---:|---|---|
-| `(0.15, 0.05)` | 92 | 10,780 | `-1.43 / +2.71` | 11 条（明显引入大量低力噪声段） |
-| `(0.25, 0.10)` | 82 | 10,310 | `-0.65 / +1.26` | 5 条（多检出 3–4 段弱盖子触碰） |
-| **`(0.35, 0.15)`（默认）** | **79** | **10,036** | **`0.00 / 0.00`** | **基准** |
-| `(0.50, 0.20)` | 78 | 9,870 | `+1.29 / -0.65` | 仅 1 条（`ep03 right` 滤掉 1 段弱盖子捏合） |
-| `(0.75, 0.30)` | 75 | 9,609 | `+2.48 / -1.68` | 3 条（开始丢失真实弱力盖子捏合） |
-| `(1.00, 0.40)` | 71 | 9,355 | `+3.27 / -3.62` | 6 条 |
-| `(1.50, 0.50)` | 67 | 9,008 | `+6.27 / -3.57` | 10 条（接触起始明显滞后约 0.21 s） |
+| `(0.15, 0.05)` | 92 | 10,780 | `-1.43 / +2.71` | 11 (adds low-force noise segments) |
+| `(0.25, 0.10)` | 82 | 10,310 | `-0.65 / +1.26` | 5 (3–4 weak lid touches added) |
+| **`(0.35, 0.15)` (default)** | **79** | **10,036** | **`0.00 / 0.00`** | **baseline** |
+| `(0.50, 0.20)` | 78 | 9,870 | `+1.29 / -0.65` | 1 (`ep03 right` drops 1 weak lid pinch) |
+| `(0.75, 0.30)` | 75 | 9,609 | `+2.48 / -1.68` | 3 (starts dropping real lid pinches) |
+| `(1.00, 0.40)` | 71 | 9,355 | `+3.27 / -3.62` | 6 |
+| `(1.50, 0.50)` | 67 | 9,008 | `+6.27 / -3.57` | 10 (~0.21 s onset delay) |
 
-- **结论**：`(0.35, 0.15)` 至 `(0.50, 0.20)` 处于非常稳定的平台区；过低会显著增加噪声误切，过高（`>= 0.75`）会延迟接触检出并漏掉轻触片段。
+`(0.35, 0.15)` through `(0.50, 0.20)` forms a flat plateau. Lower thresholds pull in noise; thresholds at or above `0.75` delay contact detection and drop light touches.
 
-### 4.3 误切（False Contacts）、漏检（Missed Grasps）与行为特征
+### 4.3 False Contacts, Missed Grasps, and Operator Behavior
 
-- **单指蹭碰/按压被误判为双指抓取**：
-  - `ep03 right seg#0`（`t=6.1..7.2s`，`peakF=1.16`）与 `ep03 left seg#3`（`t=73.0..76.5s`，`peakF=2.87`）在可视化图中表现为**仅单侧指尖受力、另一侧指尖力几乎为 0**（分别对应抓前单指蹭到鸡蛋、合盖后单指下压盒盖）。
-  - 根因在于当前 `combined_force = max(left, right)` 对单指接触不加区分。
-- **未发现主鸡蛋抓取漏检**：
-  - 10 条 episode 中全部 60 次鸡蛋抓取均被准确检出（如 `ep02` 虽为左手 5 次 + 右手 1 次的非对称分配，仍完整检出全部 6 次）。
-  - 片段外的 43 次力小峰（`>= 0.15` 且持续 `>= 3` 帧）均为 3–14 帧的短暂合盖碰触或轻擦，未达到有效抓取持续时间。
-  - 片段外检出 77 段“低开合度（`< 0.35`）但无力（`peakF ≈ 0`）”区间，经图核验均为人类在两次抓鸡蛋之间**空手保持预闭合姿态（`0.28–0.33`）移动**或任务结束空闭，不属于漏检。
+- Single-finger pokes: `ep03 right seg#0` (`t = 6.1..7.2 s`, `peakF = 1.16`) and `ep03 left seg#3` (`t = 73.0..76.5 s`, `peakF = 2.87`) show force on only one finger while the opposite finger reads near zero (grazing an egg before grasping, or pressing the lid down). Because `combined_force = max(left, right)` ignores bilaterality, these pass the base detector.
+- Zero missed primary egg grasps: all 60 egg grasps across all 10 episodes are detected, including asymmetric episodes like `ep02` (5 left, 1 right). The 43 sub-threshold force blips outside segments (`>= 0.15` for `>= 3` frames) are 3–14 frame incidental lid brushes. Another 77 intervals show low aperture (`< 0.35`) with zero force (`peakF ≈ 0`); visual inspection confirms these are empty-handed pre-closed transit motions (`0.28–0.33`).
 
-### 4.4 接近窗口、释放边界与动作稀疏度
+### 4.4 Approach Window, Release Tail, and Overlap Diagnostics
 
-- **前导闭合窗口（`pre_contact_frames=15`）**：
-  - `w[start_frame] - w[contact_start]` 中位数仅 `0.0222`；**37 / 79 段（46.8%）**在接触前 0.5 秒内夹爪闭合幅度 `< 0.02`，因操作员往往提前预闭合到 `~0.30` 再靠机械臂下移接触鸡蛋。
-  - 全部切片帧内单步 `delta_w` 高度集中在零附近：`mean = -0.000132`，`std = 0.003468`，`q01 = -0.01034`，`q99 = +0.00761`，且 **`82.3%` 的帧满足 `|delta_w| < 0.001`**。
-- **释放边界（`post_contact_frames=5`）**：
-  - 在 74/79 可检出明显张开动作的片段中，夹爪张开（超过稳态中位数 `+0.03`）相对 `contact_end` 的偏移中位数为 **`+5.0` 帧**（四分位 `[+2.0, +11.8]`，最大 `+26` 帧）——即鸡蛋落入蛋托后接触力先降到 `force_off` 以下，几帧后人手才继续完全张开。
-  - 因此在当前 `end_frame = contact_end + 5` 处，**36 / 79 段（45.6%）正处于主动张开中途（`dw > 0.003/frame`）**，且把“因臂部到达目标位置而主动松手”的张开帧混入纯触觉策略训练可能引入因果混淆（Causal Confusion）。
-- **相邻片段缓冲重叠**：
-  - 检出 **1 处相邻片段重叠**：`ep03 right` 的 `seg#5`（`[2114, 2151)`）与 `seg#6`（`[2146, 2178)`）因两段盖子捏合间隔 11 帧（仅比 `merge_gap_frames=10` 大 1 帧）未被合并，而 `seg_start` 仅用 `prev_contact_end`（2146）而非 `prev_end_frame`（2151）截断，导致 5 帧重叠且 `seg#6.start_frame` 处仍残留接触力 `0.259 > 0.15`。
+- Approach window (`pre_contact_frames = 15`): median `w[start_frame] - w[contact_start]` is only `0.0222`, and 37/79 segments (46.8%) close by less than `0.02` in the 0.5 s before contact because operators often pre-close to `~0.30` and lower the arm onto the egg. Single-step `delta_w` clusters tightly near zero (`mean = -0.000132`, `std = 0.003468`, `q01 = -0.01034`, `q99 = +0.00761`, with `82.3%` of frames satisfying `|delta_w| < 0.001`).
+- Release tail (`post_contact_frames = 5`): across 74/79 segments with clear opening, gripper opening (`+0.03` above steady median) occurs at a median offset of `+5.0` frames after `contact_end` (IQR `[+2.0, +11.8]`, max `+26`). With `end_frame = contact_end + 5`, 36/79 segments (45.6%) end mid-release (`dw > 0.003/frame`). Training a tactile-only policy on arm-triggered release frames creates causal confusion.
+- Segment overlap: 1 adjacent overlap occurred in `ep03 right` between `seg#5` (`[2114, 2151)`) and `seg#6` (`[2146, 2178)`). Two lid pinches were 11 frames apart (1 frame wider than `merge_gap_frames = 10`), and clamping `seg_start` against `prev_contact_end` (`2146`) instead of `prev_end_frame` (`2151`) caused a 5-frame overlap where `seg#6.start_frame` still carried `0.259` residual force.
 
-### 4.5 无接触参考帧（Unloaded Reference Frame）有效性验证
+### 4.5 Unloaded Reference Frame Verification
 
-- **官方元数据参考帧**：`meta/episodes/**/*.parquet` 中全部 10 条 episode × 4 路传感器的 `tactile/{sensor}/reference_frame_index` 均为 **`0`**，对应开合度 `0.873–1.000`、接触力 `<= 0.005`，100% 处于空载全开状态。
-- **片段起始帧 `seg.start_frame` 作为参考帧的检验**：
-  - 78 / 79 段的 `start_frame` 接触力 `<= 0.15`（接近 `0`），但 **`ep03 right seg#6` 的 `start_frame` 接触力高达 `0.259`**（被前一段接触尾迹污染）。
-  - 抽查 `ep00 / ep01 / ep05 / ep09` 实际解码的触觉视频像素平均绝对差（MAD，0–255 尺度）：
-    - `MAD(meta_ref, seg0_start)` 稳定在 `1.72–2.17`（主要为视频压缩噪声与微弱温漂/光漂）；
-    - 接触峰值帧差异 `MAD(meta_ref, peak)` 与 `MAD(seg0_start, peak)` 基本一致（如 `8.07 vs 7.94`、`6.70 vs 6.61`、`4.99 vs 5.02`）。
-  - **结论**：只要经过空载校验（`F < 0.05`），片段起始帧与官方 `meta_ref` 都有效；但直接无条件取 `seg.start_frame` 在紧邻片段处存在污染风险，需加空载校验并在不满足时回退至官方 `reference_frame_index`（帧 0）。
+In `meta/episodes/**/*.parquet`, `tactile/{sensor}/reference_frame_index` is `0` for all 10 episodes and all 4 sensors, with aperture `0.873–1.000` and force `<= 0.005`. Using `seg.start_frame` directly passed on 78/79 segments, but failed on `ep03 right seg#6` (`force = 0.259`). Checking decoded RGB pixel MAD (0–255 scale) on `ep00 / ep01 / ep05 / ep09` showed `MAD(meta_ref, seg0_start) = 1.72–2.17` (compression and mild drift) and nearly identical peak-contact signal (`8.07 vs 7.94`, `6.70 vs 6.61`, `4.99 vs 5.02`). Both references are valid once unloaded force is checked (`F <= 0.05`), with fallback to official `metadata` frame `0` whenever `seg.start_frame` is loaded.
 
 ---
 
-## 5. 精修方案与前后实测对比（全部 10 条 Episode 验证）
+## 5. Refinements and Before/After Comparison
 
-基于第 4 节的真实验证问题，在不改变原有接触力主检测逻辑（`combined_force = max(left, right)`、`force_on=0.35`、`force_off=0.15`、`merge_gap_frames=10`）的前提下，完成了以下精修并通过 24 项单元与回归测试：
+Keeping the base detector unchanged (`combined_force = max(left, right)`, `force_on = 0.35`, `force_off = 0.15`, `merge_gap_frames = 10`), we implemented five targeted fixes verified by 24 unit and regression tests:
 
-1. **可选持续双指接触过滤**：新增 `require_bilateral_contact`（默认 `False`）、`bilateral_force_threshold=0.15`、`min_bilateral_frames=10`，统计每段内左右指尖同时超过阈值的最长连续帧数 `max_bilateral_run`。
-2. **彻底修复相邻片段重叠**：`seg_start` 改用 `prev_end_frame` 下界截断，`seg_end` 同时受下一段 `next_contact_start` 上界约束，保持 `merge_gap_frames=10` 并在任意前后填充下严格保证零重叠。
-3. **默认 `post_contact_frames=0`**：去掉接触结束后的固定释放尾窗，降低主动松手片段混入风险。
-4. **空载参考帧校验与官方元数据回退**：新增 `load_episode_reference_frames()` 读取 LeRobot v3 `tactile/*/reference_frame_index`；逐指校验 `finger_force[seg_start] <= max_reference_force (0.05)`，不合格时回退至官方 `metadata`（无元数据时回退至 `trajectory_min_force`），并在 `GraspSegment` 中记录左右指参考帧索引与来源（`reference_frame_left/right`、`reference_source_left/right`）。
-5. **保留薄盖捏合并增加可选类型标注**：默认保留全部薄盖捏合片段，同时通过 `annotate_segment_type=True` 按 `min_gripper_pos` 标注 `object_grasp` / `lid_pinch` / `wide_contact`。
+1. Optional bilateral contact filter (`require_bilateral_contact = False` by default, `bilateral_force_threshold = 0.15`, `min_bilateral_frames = 10`), recording `max_bilateral_run` per segment.
+2. Strict non-overlapping bounds: clamp `seg_start` against `prev_end_frame` and `seg_end` against `next_contact_start`.
+3. Default `post_contact_frames = 0` to cut trailing release frames.
+4. Unloaded reference verification (`load_episode_reference_frames()`): verify `finger_force[seg_start] <= max_reference_force (0.05)` per finger, falling back to `metadata` (or `trajectory_min_force` if metadata is absent), and record `reference_frame_left/right` and `reference_source_left/right`.
+5. Segment type labeling (`annotate_segment_type = True`): tag each segment as `object_grasp`, `lid_pinch`, or `wide_contact` by `min_gripper_pos`.
 
-### 5.1 精修前后定量对比（Episodes 0–9，20 条单手轨迹）
+### 5.1 Quantitative Comparison (Episodes 0–9, 20 Single-Hand Trajectories)
 
-| 指标 | 精修前（`post=5`） | 精修后默认（`post=0, bilateral=False`） | 精修后 + 可选双指过滤（`bilateral=True`） |
+| Metric | Before (`post = 5`) | After Default (`post = 0, bilateral = False`) | After + Bilateral Filter (`bilateral = True`) |
 |---|---:|---:|---:|
-| 总段数 | 79（65 obj + 14 pinch） | 79（65 `object_grasp` + 14 `lid_pinch`） | 68（62 `object_grasp` + 6 `lid_pinch`） |
-| 60 次主鸡蛋抓取检出 | 60 / 60（100%） | **60 / 60（100%）** | **60 / 60（100%）** |
-| 每条 Episode `object_grasp` 数 | `{6,6,6,8,7,8,6,6,6,6}` | `{6,6,6,8,7,8,6,6,6,6}` | `{6,6,6,6,6,8,6,6,6,6}` |
-| 相邻片段重叠对数 | 1（`ep03 right` 5 帧） | **0** | **0** |
-| 结束帧仍处于主动张开比例（`dw > 0.003`） | 36 / 79（45.6%） | **23 / 79（29.1%）** | **18 / 68（26.5%）** |
-| 参考帧来源统计（双指合计数） | 未校验（7 段超 0.05） | `segment_start`: 150，`metadata`: 8 | `segment_start`: 130，`metadata`: 6 |
-| 全部参考帧最大接触力 | `0.2591`（受污染） | **`0.0401`**（100% `<= 0.05`） | **`0.0401`**（100% `<= 0.05`） |
-| 1-step `delta_w` 分位数（`q01 / q99`） | `-0.01034 / +0.00761` | `-0.01033 / +0.00222` | `-0.00793 / +0.00201` |
+| Total segments | 79 (65 obj + 14 pinch) | 79 (65 `object_grasp` + 14 `lid_pinch`) | 68 (62 `object_grasp` + 6 `lid_pinch`) |
+| Primary egg grasps detected | 60 / 60 (100%) | **60 / 60 (100%)** | **60 / 60 (100%)** |
+| `object_grasp` per episode | `{6,6,6,8,7,8,6,6,6,6}` | `{6,6,6,8,7,8,6,6,6,6}` | `{6,6,6,6,6,8,6,6,6,6}` |
+| Overlapping segment pairs | 1 (`ep03 right`, 5 frames) | **0** | **0** |
+| Segments ending mid-release (`dw > 0.003`) | 36 / 79 (45.6%) | **23 / 79 (29.1%)** | **18 / 68 (26.5%)** |
+| Reference sources (both fingers) | unchecked (7 > 0.05) | `segment_start`: 150, `metadata`: 8 | `segment_start`: 130, `metadata`: 6 |
+| Max reference-frame contact force | `0.2591` (contaminated) | **`0.0401`** (100% `<= 0.05`) | **`0.0401`** (100% `<= 0.05`) |
+| 1-step `delta_w` (`q01 / q99`) | `-0.01034 / +0.00761` | `-0.01033 / +0.00222` | `-0.00793 / +0.00201` |
 
-- **双指过滤明细**：开启 `require_bilateral_contact=True` 共过滤掉 11 段单指/非持续双指触碰——精准清除了全部 3 段鸡蛋区域单指误触（`ep03 left [2191-2295]` 压盖、`ep03 right [184-216]` 抓前蹭碰、`ep04 left [2357-2427]` 压盖）以及 8 段单指合盖轻触，同时 100% 保留了全部 60 次主鸡蛋抓取（`ep05` 的 8 段含 2 次真实双指重抓）与 6 段持续双指薄盖捏合。
-- **元数据回退核验**：默认配置下 7 段（8 路指尖）因 `start_frame` 处力 `> 0.05` 触发了 `metadata` 回退（含 `ep03 right seg#6` 双指均回退至帧 `0`，力降至 `0.0002 / 0.0001`），全部参考帧均通过空载检验。
+Enabling `require_bilateral_contact = True` removes 11 non-bilateral touches, including all 3 single-finger pokes in the egg aperture band (`ep03 left [2191-2295]`, `ep03 right [184-216]`, `ep04 left [2357-2427]`) and 8 single-finger lid brushes, while keeping all 60 primary egg grasps (`ep05`'s 8 segments include 2 real bilateral regrasps) and 6 bilateral lid pinches. Metadata fallback triggered on 7 segments (8 finger channels), dropping `ep03 right seg#6` reference forces to `0.0002 / 0.0001`.
 
 ---
 
-## 6. 剩余局限与动作不平衡说明
+## 6. Remaining Limitations
 
-1. **显著的动作类别不平衡（稳态帧占主导）**：
-   - 在精修后默认切片帧（11,217 帧）中，1-step `delta_w` 分布为：**闭合帧（`<= -0.001`）仅占 `11.4%`**、**准静止保持帧（`|dw| < 0.001`）高达 `84.2%`**、**轻微张开帧（`>= +0.001`）占 `4.4%`**（开启双指过滤后静止帧占 `85.5%`，`std = 0.002084`）。
-   - 原因在于操作员大量采用“提前预闭合 → 轻触闭合 → 长时间匀速搬运保持”的策略。后续在 Module 3 / 4 构建训练样本与损失函数时，必须考虑**动作目标标准化**、**引入更大闭合幅度的多刚度任务**，以及**对动态闭合/调整帧加权或重采样**，否则纯 MSE 行为克隆模型容易退化为恒输出 `0`。
-2. **接触结束前的轻微提前张开**：
-   - 尽管 `post_contact_frames=0` 已将 `q99` 张开尾从 `+0.00761` 压低至 `+0.00222`，仍有 `29.1%`（双指过滤下 `26.5%`）的片段在 `contact_end` 前最后几帧开始出现松手趋势；若后续纯触觉策略出现误松手，可在训练样本构造阶段截掉尾部释放帧。
-3. **默认模式保留单指蹭碰与薄盖捏合**：
-   - 默认 `require_bilateral_contact=False` 完整保留了全部 14 段薄盖捏合，但同时也保留了 3 段单指蹭碰/压盖；训练主抓取策略时可根据任务目标按 `segment_type` 和 `require_bilateral_contact=True` 灵活筛选。
-4. **单任务刚度单一**：
-   - 当前验证仅覆盖易碎鸡蛋单任务（`xtac-umi-g1-place-egg-into-tray`），切分阈值与类型边界（`lid_pinch_max_pos=0.12`）在进入多刚度任务（如软面包、刚性零件）前仍需再次抽样核验。
+1. Severe action imbalance: in the 11,217 refined frames, 1-step `delta_w` is `11.4%` closing (`<= -0.001`), `84.2%` near-stationary (`|dw| < 0.001`), and `4.4%` opening (`>= +0.001`) (`85.5%` stationary under bilateral filtering, `std = 0.002084`). Downstream training needs target normalization, multi-stiffness tasks with larger closing strokes, and active-frame oversampling to prevent policies from collapsing to constant zero.
+2. Residual opening at segment end: even with `post_contact_frames = 0` (`q99` down from `+0.00761` to `+0.00222`), `29.1%` of segments (`26.5%` bilateral) begin opening slightly before `contact_end`. `TactileGraspDataset` exposes `trim_end_frames` to trim trailing release frames when needed.
+3. Single-finger touches kept by default: `require_bilateral_contact = False` preserves all 14 lid pinches along with 3 single-finger touches; datasets can filter online via `segment_type` and `min_bilateral_run`.
+4. Single-task validation scope: these diagnostics cover `place-egg-into-tray` only; thresholds and `lid_pinch_max_pos = 0.12` should be spot-checked when packing new stiffness domains.

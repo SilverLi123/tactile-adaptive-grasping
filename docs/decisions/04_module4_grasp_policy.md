@@ -1,38 +1,35 @@
-# Module 4 技术决策：触觉抓取行为克隆策略模型
+# Module 4: Behavior-Cloning Grasp Policy Architectures
 
-## 1. 统一多架构策略设计（`TactileGraspPolicy`）
+## 1. Unified Multi-Architecture Policy (`TactileGraspPolicy`)
 
-对照 `docs/plan.md` 第 4.3 节与第 5 节的对比实验需求，Module 4 用单一模型类 `TactileGraspPolicy` 通过 `PolicyConfig.arch` 统一支持 7 种可公平对比的策略架构（涵盖 v1 基线与 v2 残差防过拟合架构）：
+To compare sensing modalities and temporal heads under identical training and evaluation code, a single `TactileGraspPolicy` class exposes seven architectures via `PolicyConfig.arch`:
 
-| 模式（`arch`） | 输入模态 | 时序融合与编码方式 | 默认可训练参数量 | 研究角色 |
+| `arch` | Input Modalities | Encoder and Temporal Fusion | Trainable Params | Role |
 |---|---|---|---:|---|
-| `no_tactile` | 仅夹爪历史开合度 `(B, H, 1)` | 展平 `(B, H)` → MLP | **17,668** | 无触觉对照基线（验证触觉反馈必要性） |
-| `force_gru` | 双指 12 维物理合力 + 夹爪开合度 | `LayerNorm` 投影 + 状态投影 → GRU → MLP | **121,348** | 纯物理力基线（对齐 FARM 与真机 `xensesdk`） |
-| `res_force_gru` | `sign(f)·log1p(|f|)` 压缩物理力 + 夹爪 | 本体主支路 `base_head` + Zero-Init 力残差 GRU | **139,016** | 抗 OOD 力的极速物理力升级版 |
-| `cnn_mlp` | 双侧触觉图 + 夹爪开合度 | 共享 `TactileEncoder` + 展平 `(B, H*160)` → MLP | **344,260** | 核心视触觉行为克隆基线 |
-| `cnn_gru` | 双侧触觉图 + 夹爪开合度 | 共享 `TactileEncoder` + 单层 GRU → MLP | **390,084** | 时序视触觉基线 |
-| `res_cnn_gru` | 双侧触觉图 + 夹爪开合度 | `CompactTactileEncoder`（Avg+Max 池化 + Dropout）+ Zero-Init 残差 GRU | **276,808** | 专治 CNN 过拟合与小物体稀释的纯图像升级版 |
-| `res_multimodal_gru` | 双侧触觉图 + `log1p` 物理力 + 夹爪 | `CompactTactileEncoder` + 力编码 + Zero-Init 残差 GRU | **302,344** | 全能主力冲冠版（软物看图 + 脆物/硬物看力） |
+| `no_tactile` | Gripper history `(B, H, 1)` only | Flatten `(B, H)` -> MLP | 17,668 | Blind baseline |
+| `force_gru` | Bilateral 12-D force + gripper pos | `LayerNorm` projection + state proj -> GRU -> MLP | 121,348 | Physical force baseline (aligned with FARM and `xensesdk`) |
+| `res_force_gru` | `sign(f)·log1p(|f|)` force + gripper pos | Proprioceptive `base_head` + zero-init force residual GRU | 139,016 | OOD-force-compressed residual variant |
+| `cnn_mlp` | Bilateral tactile images + gripper pos | Shared `TactileEncoder` + flatten `(B, H*160)` -> MLP | 344,260 | Non-recurrent visuotactile baseline |
+| `cnn_gru` | Bilateral tactile images + gripper pos | Shared `TactileEncoder` + 1-layer GRU -> MLP | 390,084 | Recurrent visuotactile baseline (and v3 CSO backbone) |
+| `res_cnn_gru` | Bilateral tactile images + gripper pos | `CompactTactileEncoder` (Avg+Max pool + Dropout) + zero-init residual GRU | 276,808 | Anti-overfitting offline visuotactile variant |
+| `res_multimodal_gru` | Bilateral tactile images + `log1p` force + gripper pos | `CompactTactileEncoder` + force encoder + zero-init residual GRU | 302,344 | Multimodal image + force fusion |
 
-## 2. 关键实现决策
+## 2. Key Design Decisions
 
-1. **轻量 4 层自建 2D CNN（`TactileEncoder`）而非大型 ResNet**：
-   - 输入为 **6 通道双指触觉差分图**（左指 RGB + 右指 RGB 通道拼接），分布显著不同于自然图像；
-   - 4 层 `Conv2d(stride=2) + BatchNorm2d + ReLU` 配合 `AdaptiveAvgPool2d(1)` 将任意分辨率压缩为 128 维特征，参数量控制在 ~34–39 万，兼顾在 8.8k 样本上防过拟合与未来真机 30–100 Hz 实时推理低延迟。
-2. **跨时间步共享 CNN 权重**：
-   - 将 `(B, H, 6, h, w)` 合并为 `(B*H, 6, h, w)` 过同一编码器后再恢复 `(B, H, 128)`，保证所有历史帧特征处于同一表征空间。
-3. **低维状态先投影再融合**：
-   - 将 1 维 `gripper_pos` 先经 `Linear(1 -> 32) + ReLU` 投影再与 128 维触觉特征拼接为 160 维，避免本体开合度被高维触觉特征淹没。
-4. **动作标准化统计内置为模型缓冲区（`register_buffer`）**：
-   - Module 3 实测 `target_delta` 的 4 步标准差相差 3.3 倍（`0.00251` vs `0.00828`）。将 `action_mean` 与 `action_std` 存为模型 `buffer`，随 `state_dict` 自动保存/加载：
-     - 训练阶段 `forward()` 预测标准化空间 `delta_w_norm`；
-     - 推理阶段 `predict_delta()` 自动反标准化输出真实物理尺度增量 $\widehat{\Delta w}$。
-5. **严格隔离的无触觉与物理力消融**：
-   - `no_tactile` 模式下不构建触觉编码器且完全忽略 `tactile` 参数（单测已验证输入全零与高幅随机噪声时输出严格一致）；
-   - `force_gru` / `res_force_gru` / `res_multimodal_gru` 仅在用到力时注册 `force_mean / force_std` 缓冲区（仅在训练集拟合，避免破坏旧版权重 `state_dict` 严格加载），且纯力架构训练与评测时自动跳过图像加载（`load_tactile=False`）。
-6. **防闭环因果混淆解耦开关（`current_state_only` / `--current-state-only`）**：
-   - 开启后屏蔽过去 `H-1` 帧夹爪开合度（仅保留当前帧 `w(t)`，彻底堵死速度惯性 Copycat 作弊），同时保留完整 `H` 帧触觉力或触觉图像序列供 GRU 提取时序接触动态；单测严格验证修改历史夹爪位置输出不变、修改历史触觉输出响应，且对旧权重 100% 向后兼容。
+1. Compact 4-layer 2-D CNN (`TactileEncoder` / `CompactTactileEncoder`) instead of ResNet:
+   Input frames are 6-channel bilateral tactile difference images (left RGB + right RGB stacked), whose statistics differ sharply from natural photographs. Four `Conv2d(stride=2) + BatchNorm2d + ReLU` blocks followed by global pooling (`AdaptiveAvgPool2d` in v1, concatenated `AvgPool + MaxPool` + `LayerNorm` in `CompactTactileEncoder`) keep parameters in the 277k–390k range, curbing overfitting on ~10k–24k frames while keeping real-time 30–100 Hz inference lightweight.
+2. Shared CNN weights across time:
+   `(B, H, 6, h, w)` is reshaped to `(B*H, 6, h, w)` through a single encoder and unflattened back to `(B, H, 128)` so every history step maps to the same embedding space.
+3. Low-dimensional state projection before concatenation:
+   Scalar `gripper_pos` passes through `Linear(1 -> 32) + ReLU` before concatenating with the 128-D tactile embedding so proprioception is not drowned out by high-dimensional tactile features.
+4. Normalization statistics stored as buffers (`register_buffer`):
+   Because step-1 and step-4 `target_delta` standard deviations differ by 3.3× (`0.00251` vs `0.00828`), `action_mean` and `action_std` are stored inside `state_dict`. `forward()` predicts normalized `delta_w_norm` during training, while `predict_delta()` automatically denormalizes back to physical units during inference.
+5. Strict modality isolation and backward compatibility:
+   - `no_tactile` instantiates no CNN and ignores tactile tensors completely (verified by unit tests checking identical output under zero vs high-amplitude noise tactile inputs).
+   - `force_gru`, `res_force_gru`, and `res_multimodal_gru` register `force_mean` / `force_std` buffers only when force is used (fit strictly on the training split), keeping older non-force checkpoints loadable with `strict=True`. Force-only runs set `load_tactile = False` to skip image I/O.
+6. Decoupled history switch (`current_state_only` / `--current-state-only`):
+   When enabled, past `H-1` gripper positions are masked out (keeping only current `w(t)`) while preserving the full `H`-frame tactile image or force history for the GRU. This removes the velocity-extrapolation shortcut that causes closed-loop causal confusion. Unit tests verify zero leakage from past gripper positions, live sensitivity to past tactile frames, and full backward compatibility with checkpoints saved before this field existed.
 
-## 3. 单元测试验证
+## 3. Verification
 
-- `tests/test_grasp_policy.py` 与全仓库共 **78 项测试全部通过（0 warning）**，验证了全部 7 种架构的前向输出形状、全参数梯度流通、`no_tactile / force_gru` 图像隔离、`current_state_only` 零位置历史泄漏、旧权重 `state_dict` 向后兼容、任意图像分辨率兼容以及标准化缓冲区持久化一致性。
+All 78 unit tests in `tests/test_grasp_policy.py` and the rest of the core test suite pass with zero warnings, covering output shapes for all seven architectures, full-parameter gradient flow, `no_tactile` / `force_gru` image isolation, `current_state_only` zero-leakage guarantees, checkpoint backward compatibility, arbitrary image resolutions, and buffer persistence.
