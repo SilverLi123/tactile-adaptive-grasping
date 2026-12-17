@@ -110,3 +110,51 @@
 4. **离线选冠与闭环对接**：
    - **离线第一主力**：`res_cnn_gru`（全能 + 未见物体绝对领先）；
    - **闭环终审候选**：将 `res_cnn_gru`、`res_multimodal_gru`、`res_force_gru` 与 `no_tactile` 接入 MuJoCo 闭环仿真进行成功率、防捏碎峰值力与未见物体闭环终审。
+
+---
+
+### 3.5 闭环安全视触觉模型实测（v3：`ms_cso_cnn_gru`，本地 RTX 3050）
+
+结合 Module 7A MuJoCo 闭环仿真揭示的两大机理（`S-07`：历史夹爪位置速度捷径导致闭环因果混淆与滑落；`S-08`：残差主支路 `base_head(w)` 在 30 Hz 闭环出现慢漂移累加过压），本轮设计并本地训练了面向实机部署的**闭环安全视触觉策略 `ms_cso_cnn_gru`**，轻量产物归档于 `docs/results/multi_stiffness_v3_cso/`：
+
+- **设计要点**：
+  - 架构：`cnn_gru`（390,084 参数，**不带盲目 `base_head`**，规避闭环稳态慢捏漂移）；
+  - 时序解耦：`--history-len 4 --current-state-only`（仅输入当前帧夹爪位置 `w[t]` 堵死位置速度捷径，同时保留完整 4 帧双指触觉图像序列供 GRU 提取形变动态）；
+  - 防过拟合与防提前张爪：`--tactile-aug --dropout 0.3 --weight-decay 1e-3 --trim-end-frames 10`；
+  - 低内存本地训练工程配置：将 `multi_stiffness`（5.1 GB）同步至本地 ext4（`/mnt/d` 9P 单段加载 `202 ms` → ext4 `14 ms`，提速约 15 倍），使用 `--num-workers 0`、关闭 `--cache-in-memory`、开启 CUDA AMP FP16；20 轮总耗时 **1 小时 45 分 42 秒**，内存恒定 `~1.7 GiB / 5.8 GiB`、显存恒定 `~2.77 GiB / 8 GiB`，全程零 OOM。
+
+#### （1）训练收敛与同分布闭环安全对照（`trim_end_frames=10`，`val=6,058` / 动态 `1,764`）
+
+| 闭环安全模型（均含 `CSO + trim10`） | 最佳 Epoch | 末轮 `train_loss` | 最佳 `val_loss` | MAE (step 1) | MAE (all) | **Active MAE** | **Active Sign Acc** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ms_cso_force_gru`（4 帧力+1 帧位置） | 9 | `0.1714` | `0.1368` | `0.001167` | `0.002524` | `0.006431` | `82.6%` |
+| **`ms_cso_cnn_gru`（4 帧图+1 帧位置）** | 9 | `0.1725` | **`0.1079`** (`-21.1%`) | **`0.000974`** (`-16.5%`) | **`0.002045`** (`-19.0%`) | **`0.006050`** (`-5.9%`) | **`86.5%`** (`+3.9%`) |
+
+- `ms_cso_cnn_gru` 在 Epoch 1（`val_loss=0.1363`）即低于 `ms_cso_force_gru` 最佳值；Epoch 9 达到最佳 `0.1079` 后至 Epoch 20 维持 `0.1098`，全程无过拟合（见 `docs/results/multi_stiffness_v3_cso/ms_cso_cnn_gru/loss_curves.png`）。
+
+#### （2）统一口径离线横评：`multi_stiffness val`（6,488 样本）与 `unseen_blocks all`（3,106 样本）
+
+| 评测集 | 模型 | 闭环安全 | Norm Loss | MAE (step 1) | MAE (all) | **Active MAE** | **Active Sign Acc** | Contact MAE (±10f) | **Post-Contact Overclose (Rate)** |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `multi_stiffness val` | `no_tactile` *(有速度捷径)* | 否 | `0.0854` | `0.000742` | `0.001763` | `0.004528` | `93.6%` | `0.005059` | `0.001235` (39.7%) |
+| `multi_stiffness val` | `res_cnn_gru` *(捷径+残差)* | 否 | `0.0819` | `0.000771` | `0.001796` | `0.004414` | `91.3%` | `0.004878` | `0.000801` (29.8%) |
+| `multi_stiffness val` | `cso_force_gru` | **是** | `0.1474` | `0.001231` | `0.002765` | `0.006446` | `77.8%` | `0.007448` | `0.001680` (27.9%) |
+| `multi_stiffness val` | **`cso_cnn_gru`（v3）** | **是** | **`0.1133`** | **`0.001005`** | **`0.002209`** | **`0.005852`** | **`84.5%`** | **`0.006360`** | **`0.001050`** (42.5%) |
+| `unseen_blocks all` | `zero_baseline` | - | - | `0.001603` | `0.003757` | `0.006353` | `0.0%` | `0.008620` | `0.000006` (0.6%) |
+| `unseen_blocks all` | `no_tactile` *(有速度捷径)* | 否 | `0.1256` | `0.001012` | `0.002441` | `0.003824` | `97.0%` | `0.006205` | `0.001271` (28.4%) |
+| `unseen_blocks all` | `res_cnn_gru` *(捷径+残差)* | 否 | `0.0966` | `0.000854` | `0.002047` | `0.003177` | `97.4%` | `0.005398` | `0.000982` (10.0%) |
+| `unseen_blocks all` | `cso_force_gru` | **是** | `0.2414` | `0.001749` | `0.004301` | `0.006925` | `81.4%` | `0.012226` | `0.003957` (40.2%) |
+| `unseen_blocks all` | **`cso_cnn_gru`（v3）** | **是** | **`0.1802`** | **`0.001373`** | **`0.003312`** | **`0.005253`** | **`90.1%`** | **`0.008709`** | **`0.002258`** (44.9%) |
+
+#### （3）核心实证结论与实机部署要点
+
+1. **在闭环安全组内全面压制纯力模型，并补齐未见物体泛化短板**：
+   - 在 `multi_stiffness val` 上，`cso_cnn_gru` 相比 `cso_force_gru` 降低 `Norm Loss -23.1%`、`MAE (all) -20.1%`、`Active MAE -9.2%`、`Post-Contact Overclose -37.5%`，方向准确率提高 `+6.7%`；分任务中，对盲抓 `no_tactile` 分别将软面包过压降 `-36.2%`（`0.002240 → 0.001429`）、易碎鸡蛋过压降 `-50.8%`（`0.001046 → 0.000515`），并在刚性零件轻接触段将 `cso_force_gru` 的过压暴降 `-60.9%`（`0.003061 → 0.001196`）。
+   - 在零样本未见积木 `unseen_blocks` 上，`cso_force_gru` 的 `Active MAE`（`0.006925`）甚至弱于 `zero_baseline`（`0.006353`），而 **`cso_cnn_gru` 全面领先 `cso_force_gru` 21%–43%**（`Active MAE 0.005253` `-24.1%`、`Sign Acc 90.1%` `+8.7%`、`Contact MAE -28.8%`、`Post-Contact Overclose -42.9%`）。
+2. **轨迹图验证接触灵敏度与零漂移持握**：
+   - `unseen_blocks` 代表段（`stack-three-blocks ep0 left`）中，`cso_cnn_gru` 在接触瞬间（第 12–14 帧）即迅速刹停贴合真值，比 `cso_force_gru`（滞后至第 15–19 帧）**提前约 5 帧制动**；
+   - `parts-sorting` 轻接触段（`ep8 left`）中，`cso_force_gru` 持续输出 `-0.045` 误闭，而 `cso_cnn_gru` 全程紧贴 `0.000`；
+   - `bread` 与 `egg` 持握段（第 30–130 帧）输出稳定锁定在 `0.0000`，无残差慢捏漂移且无末段提前张爪。
+3. **XTac-UMI G1 实机泛化实验候选梯队与安全提示**：
+   - 实机闭环对照三权重：`outputs/runs/ms_cso_cnn_gru/best.pt`（视触觉主力）、`outputs/runs/ms_cso_force_gru/best.pt`（4 帧纯力对照）、`outputs/runs/ms_h1_force_gru/best.pt`（1 帧纯力基线）；
+   - 实机首测 `cso_cnn_gru` 建议默认开启 `--enable-force-guard`，并核对实机触觉输入与训练预处理严格一致（未加载空载参考帧相减的 RGB 差分 `(frame_rgb - ref_rgb) / 255.0`，resize 至 `128×224`）。

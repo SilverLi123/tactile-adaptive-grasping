@@ -14,6 +14,7 @@
 | **E-04** | Module 1 | 本地运行 `pytest` 时被系统全局 ROS 2 Jazzy 插件拦截并报 `ModuleNotFoundError: No module named 'lark'` | ROS 2 的 `pytest11` entry points 注入了隔离 `.venv` 环境 | 在 `pyproject.toml` 中永久配置 `addopts = "-p no:launch_testing -p no:launch_testing_ros_pytest_entrypoint -p no:launch_ros"` | **已解决**（45/45 测试零警告通过） |
 | **E-05** | Module 5 | 本地 WSL2 训练 `cnn_gru` 发生内存溢出（OOM），直接导致 WSL2 实例崩溃 | WSL2 可用内存仅 ~8 GB，同时开启 `--cache-in-memory` 与 `--num-workers 4` 时多进程 `fork` 复制了 4 份 ~1.85 GB 的解压缓存；而不开缓存时跨 `/mnt/d` 随机读取 65 个 `.npz` 文件导致严重磁盘 I/O 瓶颈 | 本地 WSL2 改用 `--num-workers 0 --cache-in-memory`（单进程驻留内存，仅占 ~1.85 GB）；多刚度大数据集迁移至 Google Colab T4（16 GB VRAM / 12.7 GB RAM）训练 | **已解决** |
 | **E-06** | Module 5–6 | Colab T4 上 GPU 利用率极低、单轮训练耗时过长（约 300 s/epoch） | `DataLoader` 在 CPU 端对每个样本逐帧执行 `uint8 → float32` 转换、参考帧相减与轴转置（单轮 CPU 内存读写高达 ~360 GB），拖慢 GPU；且 `no_tactile` 仍无谓加载触觉图像 | ① `no_tactile` 设置 `load_tactile=False` 跳过读图；② Dataset 支持 `return_raw_uint8=True`，将类型转换与减参考帧移至 GPU 端 `prepare_tactile_batch()` 批量并行执行；③ 开启 CUDA AMP FP16 自动混合精度 | **已解决**（训练显著提速，T4 上完整 20 轮多刚度训练可稳定完成） |
+| **E-07** | Module 5–6 | Colab 故障回退到本地 WSL2（5.8 GiB RAM + RTX 3050 8 GB）训练 5.1 GB 多刚度视觉模型 `ms_cso_cnn_gru` 时，开启 `--cache-in-memory` 必 OOM，而直接读 `/mnt/d` 9P 文件系统单段加载达 `202 ms`（20 轮预计超 25 小时） | ① 5.1 GB 数据集大于 WSL2 可用物理内存；② `WeightedRandomSampler` 跨 160+ 个未压缩 `.npz` 随机采样导致 LRU 缓存命中率低，WSL2 跨盘 `/mnt/d` 9P 协议成为严重 I/O 瓶颈 | 将 `multi_stiffness` 同步至本地 Linux ext4（`data/multi_stiffness`，已 gitignore），实测单段读取由 `202 ms → 14 ms`（**提速 ~15 倍**）；关闭 `--cache-in-memory` 并设 `--num-workers 0`（仅依赖 `lru_cache_size=8` 与内核可回收 Page Cache） | **已解决**（20 轮完整训练仅耗 **1h 45m 42s**，内存恒定 `1.7 GiB / 5.8 GiB`、显存 `2.77 GiB / 8 GiB`，零 OOM） |
 
 ---
 
@@ -41,6 +42,7 @@
 | **S-06** | Module 6–7A | **离线开环评测 vs 闭环物理验证鸿沟**：早期仅做离线开环评测，且 MuJoCo 物理仿真目前输出高精度 12 维接触力（不含 Xense 光学三色光渲染图），无法直接测试真实视触觉图像权重 | 离线数据集不响应策略自身动作改变下一帧接触力；常规物理引擎与真实三色光视触觉存在光学域差距 | ① Module 7A 已落地官方 XTac-UMI G1 RS00 MuJoCo 闭环多刚度仿真，用 12 维物理力完成 Real-to-Sim 闭环验证；② `res_cnn_gru` 留待真机 `xensesdk` 闭环验证 | **物理力闭环已落地**（见 `docs/decisions/07_module7a_mujoco_closed_loop.md`）；视触觉真机闭环待硬件到位 |
 | **S-07** | Module 7A | **离线高分 `H=4` 模型在真闭环中发生严重因果混淆（Causal Confusion）**：旧 `H=4` 模型进 MuJoCo 闭环滑落率高达 `33.3%–56.7%`（`ms_force_gru` 成功率仅 `50.0%`、`ms_res_force_gru` 仅 `26.7%`），大幅落后于 `ms_h1_force_gru (90.0%)` | ① **历史位置速度捷径在闭环反噬**：`H=4` 偷看过去 4 帧夹爪位置 `w(t-3..t)`，一进闭环便导致过冲与回弹松手滑落；② 尾部残留轻微松手帧（`D-04`）进一步放大滑落 | 实现 **`--current-state-only`（方案 2）**：屏蔽过去 3 帧夹爪位置（只留当前帧 `w(t)` 堵死速度作弊），同时保留完整 4 帧触觉序列给 GRU 提取力变化率，并搭配 `--trim-end-frames 10` | **已彻底解决滑落与因果混淆**：`cso_force_gru`（4 帧力 + 1 帧位置）闭环成功率由 **`50.0% → 90.0%`**（+40%）、滑落率由 **`33.3% → 0.0%`**（清零！刚性块 `100%`、鸡蛋 `100%`、软面包 `70%`），且离线方向准确率较 `H=1` 提升 `+13.8%`（`68.8% → 82.6%`）；`cso_res_force_gru` 滑落率亦从 **`56.7% → 0.0%`** |
 | **S-08** | Module 7A | **残差主支路在 30 Hz 闭环中出现“慢漂移累加过压”**：离线表现优秀的残差结构加上 `--current-state-only` 后（`cso_res_force_gru`），滑落已清零但接触后 2 秒内接触力匀速斜坡式爬升（`1.2 N → 5.0 N`），导致损伤率达 `53.3%`（软面包 `100%` 压坏、鸡蛋 `60%` 压坏），明显逊于无残差 `cso_force_gru`（损伤 `10.0%`） | 盲目本体主支路 `base_head(w[t])` 看不到接触力，在夹爪半开稳态下会持续输出极微小的闭合偏置（如 `-0.0005/帧`）；当残差支路早停（`best_epoch=3`）未能 100% 抵消该偏置时，离线单步几乎不可见，但在 30 Hz 闭环累加 60 步即形成持续过压 | ① 闭环力控场景优先采用无盲目 `base_head` 的纯触觉门控 GRU（`cso_force_gru / h1_force_gru`），力曲线自动锁定在 `1.0–1.4 N` 零漂移；② 后续若需结合 `log1p` 软压缩冲刺软面包，直接单独给 `cso_force_gru` 加对数力压缩（不带 `base_head`） | **机理已通过闭环力学曲线实证定位**（见 `outputs/sim_eval/v2_cso_check/sim_trajectories.png`） |
+| **S-09** | Module 5–6 / 7B | **闭环安全架构下的视触觉跨物体泛化验证**：纯力闭环冠军 `cso_force_gru` 在未见积木（`unseen_blocks`）上泛化偏弱（`Active MAE 0.006925` 弱于 `zero_baseline 0.006353`），且接触刹停滞后约 5 帧、轻接触硬零件易误闭（`-0.045`） | 仅依赖 12 维合力在硬物 OOD 大力与轻接触微力两极均存在灵敏度短板；而此前未将防过拟合（`S-03`）、防因果混淆（`S-07`）与无残差防慢捏（`S-08`）三项改进合并到视触觉模型 | 训练 v3 实机闭环安全视触觉模型 **`ms_cso_cnn_gru`**（`cnn_gru + H=4 + --current-state-only + --tactile-aug + --trim-end-frames 10 + dropout=0.3 + wd=1e-3`，无盲目 `base_head`） | **离线与跨物体泛化已闭环验证，就绪上实机**：20 轮零过拟合（最佳 `val_loss=0.1079` 较 `cso_force_gru` `-21.1%`）；`unseen_blocks` 全面领先 `cso_force_gru` 21%–43%（`Active MAE 0.005253` `-24.1%`、`Sign Acc 90.1%`、`Overclose -42.9%`），刹车提前约 5 帧且持握段零漂移，已归档至 `docs/results/multi_stiffness_v3_cso/` |
 
 ---
 
@@ -67,3 +69,9 @@
    - `docs/results/multi_stiffness_v2/eval_unseen_v2_multimodal/report.md`
    - `docs/results/multi_stiffness_v2/ms_res_cnn_gru/loss_curves.png`
 8. **Module 7A MuJoCo 闭环 Real-to-Sim 实测与 `H=1` vs `H=4` 因果混淆验证**：[07_module7a_mujoco_closed_loop.md](decisions/07_module7a_mujoco_closed_loop.md)
+9. **v3 闭环安全视触觉模型实测（`ms_cso_cnn_gru` 本地训练 + 跨物体泛化对比）**：
+   - `docs/results/multi_stiffness_v3_cso/ms_cso_cnn_gru/loss_curves.png`
+   - `docs/results/multi_stiffness_v3_cso/eval_ms_cso_cnn_gru/report.md`
+   - `docs/results/multi_stiffness_v3_cso/eval_ms_cso_cnn_gru/trajectory_comparison.png`
+   - `docs/results/multi_stiffness_v3_cso/eval_unseen_cso_cnn_gru/report.md`
+   - `docs/results/multi_stiffness_v3_cso/eval_unseen_cso_cnn_gru/trajectory_comparison.png`

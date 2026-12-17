@@ -1,0 +1,521 @@
+{
+  "processed_dir": "data/multi_stiffness",
+  "split": "val",
+  "tasks": [
+    "xtac-umi-g1-parts-sorting",
+    "xtac-umi-g1-pick-one-bread-item-of-each-type",
+    "xtac-umi-g1-place-egg-into-tray"
+  ],
+  "models": [
+    {
+      "name": "zero_baseline",
+      "arch": "zero",
+      "checkpoint_path": null,
+      "overall": {
+        "loss": null,
+        "mae_step1": 0.0012900674482807517,
+        "mae_all": 0.0030675146263092756,
+        "active_mae": 0.00888306275010109,
+        "active_sign_acc": 0.0,
+        "num_samples": 6488,
+        "num_active_samples": 2151
+      },
+      "by_task": {
+        "xtac-umi-g1-parts-sorting": {
+          "loss": null,
+          "mae_step1": 0.0005537249380722642,
+          "mae_all": 0.0013354601105675101,
+          "active_mae": 0.005230300594121218,
+          "active_sign_acc": 0.0,
+          "num_samples": 2723,
+          "num_active_samples": 636
+        },
+        "xtac-umi-g1-pick-one-bread-item-of-each-type": {
+          "loss": null,
+          "mae_step1": 0.003172798315063119,
+          "mae_all": 0.007532619871199131,
+          "active_mae": 0.01745416410267353,
+          "active_sign_acc": 0.0,
+          "num_samples": 1728,
+          "num_active_samples": 733
+        },
+        "xtac-umi-g1-place-egg-into-tray": {
+          "loss": null,
+          "mae_step1": 0.0006772555061616004,
+          "mae_all": 0.0015950956149026752,
+          "active_mae": 0.0038198125548660755,
+          "active_sign_acc": 0.0,
+          "num_samples": 2037,
+          "num_active_samples": 782
+        }
+      },
+      "contact_onset": {
+        "window_radius": 10,
+        "contact_mae_step1": 0.004755248315632343,
+        "contact_mae": 0.010708015412092209,
+        "post_contact_overclose": 0.00010214673966402188,
+        "post_contact_overclose_rate": 0.042283298097251586,
+        "contact_sign_acc": 0.0,
+        "num_contact_samples": 903,
+        "num_post_contact_samples": 473
+      },
+      "contact_onset_by_task": {
+        "xtac-umi-g1-parts-sorting": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.0026207626797258854,
+          "contact_mae": 0.005943766329437494,
+          "post_contact_overclose": 2.5287219614256173e-05,
+          "post_contact_overclose_rate": 0.0,
+          "contact_sign_acc": 0.0,
+          "num_contact_samples": 315,
+          "num_post_contact_samples": 165
+        },
+        "xtac-umi-g1-pick-one-bread-item-of-each-type": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.009398478083312511,
+          "contact_mae": 0.020885532721877098,
+          "post_contact_overclose": 0.00020477850921452045,
+          "post_contact_overclose_rate": 0.1038961038961039,
+          "contact_sign_acc": 0.0,
+          "num_contact_samples": 294,
+          "num_post_contact_samples": 154
+        },
+        "xtac-umi-g1-place-egg-into-tray": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.002398968441411853,
+          "contact_mae": 0.0056350501254200935,
+          "post_contact_overclose": 8.186446211766452e-05,
+          "post_contact_overclose_rate": 0.025974025974025976,
+          "contact_sign_acc": 0.0,
+          "num_contact_samples": 294,
+          "num_post_contact_samples": 154
+        }
+      }
+    },
+    {
+      "name": "no_tactile",
+      "arch": "no_tactile",
+      "checkpoint_path": "/mnt/d/tactile_robotics_data/tactile_runs/ms_no_tactile/best.pt",
+      "overall": {
+        "loss": 0.085357525274525,
+        "mae_step1": 0.0007417126907967031,
+        "mae_all": 0.0017626199405640364,
+        "active_mae": 0.004527907352894545,
+        "active_sign_acc": 0.935981308411215,
+        "num_samples": 6488,
+        "num_active_samples": 2151
+      },
+      "by_task": {
+        "xtac-umi-g1-parts-sorting": {
+          "loss": 0.03578430414199829,
+          "mae_step1": 0.0004284653696231544,
+          "mae_all": 0.0010332319652661681,
+          "active_mae": 0.0032663806341588497,
+          "active_sign_acc": 0.939873417721519,
+          "num_samples": 2723,
+          "num_active_samples": 636
+        },
+        "xtac-umi-g1-pick-one-bread-item-of-each-type": {
+          "loss": 0.22592948377132416,
+          "mae_step1": 0.0015618912875652313,
+          "mae_all": 0.0037475256249308586,
+          "active_mae": 0.008120997808873653,
+          "active_sign_acc": 0.9590163934426229,
+          "num_samples": 1728,
+          "num_active_samples": 733
+        },
+        "xtac-umi-g1-place-egg-into-tray": {
+          "loss": 0.03237742930650711,
+          "mae_step1": 0.00046468962682411075,
+          "mae_all": 0.0010538353817537427,
+          "active_mae": 0.00218595820479095,
+          "active_sign_acc": 0.9110824742268041,
+          "num_samples": 2037,
+          "num_active_samples": 782
+        }
+      },
+      "contact_onset": {
+        "window_radius": 10,
+        "contact_mae_step1": 0.002290760399773717,
+        "contact_mae": 0.005058889277279377,
+        "post_contact_overclose": 0.0012345346622169018,
+        "post_contact_overclose_rate": 0.3974630021141649,
+        "contact_sign_acc": 0.9676214196762142,
+        "num_contact_samples": 903,
+        "num_post_contact_samples": 473
+      },
+      "contact_onset_by_task": {
+        "xtac-umi-g1-parts-sorting": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.0018241220386698842,
+          "contact_mae": 0.004044251516461372,
+          "post_contact_overclose": 0.00047178531531244516,
+          "post_contact_overclose_rate": 0.18787878787878787,
+          "contact_sign_acc": 0.964,
+          "num_contact_samples": 315,
+          "num_post_contact_samples": 165
+        },
+        "xtac-umi-g1-pick-one-bread-item-of-each-type": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.003690913086757064,
+          "contact_mae": 0.007909958250820637,
+          "post_contact_overclose": 0.0022399991285055876,
+          "post_contact_overclose_rate": 0.6233766233766234,
+          "contact_sign_acc": 0.9781021897810219,
+          "num_contact_samples": 294,
+          "num_post_contact_samples": 154
+        },
+        "xtac-umi-g1-place-egg-into-tray": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.0013905770611017942,
+          "contact_mae": 0.003294931957498193,
+          "post_contact_overclose": 0.001046302029863,
+          "post_contact_overclose_rate": 0.3961038961038961,
+          "contact_sign_acc": 0.9605734767025089,
+          "num_contact_samples": 294,
+          "num_post_contact_samples": 154
+        }
+      }
+    },
+    {
+      "name": "cso_force_gru",
+      "arch": "force_gru",
+      "checkpoint_path": "outputs/runs/ms_cso_force_gru/best.pt",
+      "overall": {
+        "loss": 0.14738663632101717,
+        "mae_step1": 0.0012306272983551025,
+        "mae_all": 0.0027648264076560736,
+        "active_mae": 0.00644627446308732,
+        "active_sign_acc": 0.7780373831775701,
+        "num_samples": 6488,
+        "num_active_samples": 2151
+      },
+      "by_task": {
+        "xtac-umi-g1-parts-sorting": {
+          "loss": 0.08843600004911423,
+          "mae_step1": 0.0008465583669021726,
+          "mae_all": 0.001933676889166236,
+          "active_mae": 0.0046843537129461765,
+          "active_sign_acc": 0.75,
+          "num_samples": 2723,
+          "num_active_samples": 636
+        },
+        "xtac-umi-g1-pick-one-bread-item-of-each-type": {
+          "loss": 0.3634299039840698,
+          "mae_step1": 0.0024973335675895214,
+          "mae_all": 0.005590893793851137,
+          "active_mae": 0.011638451367616653,
+          "active_sign_acc": 0.837431693989071,
+          "num_samples": 1728,
+          "num_active_samples": 733
+        },
+        "xtac-umi-g1-place-egg-into-tray": {
+          "loss": 0.042919185012578964,
+          "mae_step1": 0.0006694840849377215,
+          "mae_all": 0.001478512422181666,
+          "active_mae": 0.0030124082695692778,
+          "active_sign_acc": 0.7448453608247423,
+          "num_samples": 2037,
+          "num_active_samples": 782
+        }
+      },
+      "contact_onset": {
+        "window_radius": 10,
+        "contact_mae_step1": 0.0035693685058504343,
+        "contact_mae": 0.007447825279086828,
+        "post_contact_overclose": 0.0016804923070594668,
+        "post_contact_overclose_rate": 0.27906976744186046,
+        "contact_sign_acc": 0.9564134495641345,
+        "num_contact_samples": 903,
+        "num_post_contact_samples": 473
+      },
+      "contact_onset_by_task": {
+        "xtac-umi-g1-parts-sorting": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.0031505825463682413,
+          "contact_mae": 0.00709488894790411,
+          "post_contact_overclose": 0.003061328548938036,
+          "post_contact_overclose_rate": 0.3090909090909091,
+          "contact_sign_acc": 0.972,
+          "num_contact_samples": 315,
+          "num_post_contact_samples": 165
+        },
+        "xtac-umi-g1-pick-one-bread-item-of-each-type": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.005740923807024956,
+          "contact_mae": 0.011329874396324158,
+          "post_contact_overclose": 0.0013245835434645414,
+          "post_contact_overclose_rate": 0.38311688311688313,
+          "contact_sign_acc": 0.9525547445255474,
+          "num_contact_samples": 294,
+          "num_post_contact_samples": 154
+        },
+        "xtac-umi-g1-place-egg-into-tray": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.001846512546762824,
+          "contact_mae": 0.00394391966983676,
+          "post_contact_overclose": 0.0005569333443418145,
+          "post_contact_overclose_rate": 0.14285714285714285,
+          "contact_sign_acc": 0.946236559139785,
+          "num_contact_samples": 294,
+          "num_post_contact_samples": 154
+        }
+      }
+    },
+    {
+      "name": "cnn_gru",
+      "arch": "cnn_gru",
+      "checkpoint_path": "/mnt/d/tactile_robotics_data/tactile_runs/ms_cnn_gru/best.pt",
+      "overall": {
+        "loss": 0.10609121947651488,
+        "mae_step1": 0.0010844384087249637,
+        "mae_all": 0.0024924566969275475,
+        "active_mae": 0.005509414244443178,
+        "active_sign_acc": 0.7845794392523364,
+        "num_samples": 6488,
+        "num_active_samples": 2151
+      },
+      "by_task": {
+        "xtac-umi-g1-parts-sorting": {
+          "loss": 0.03779909387230873,
+          "mae_step1": 0.000649527704808861,
+          "mae_all": 0.0014924600254744291,
+          "active_mae": 0.003648731391876936,
+          "active_sign_acc": 0.7262658227848101,
+          "num_samples": 2723,
+          "num_active_samples": 636
+        },
+        "xtac-umi-g1-pick-one-bread-item-of-each-type": {
+          "loss": 0.2805319130420685,
+          "mae_step1": 0.002256592269986868,
+          "mae_all": 0.00514611043035984,
+          "active_mae": 0.009735988453030586,
+          "active_sign_acc": 0.7950819672131147,
+          "num_samples": 1728,
+          "num_active_samples": 733
+        },
+        "xtac-umi-g1-place-egg-into-tray": {
+          "loss": 0.049402955919504166,
+          "mae_step1": 0.000671468791551888,
+          "mae_all": 0.0015781102702021599,
+          "active_mae": 0.0030609688255935907,
+          "active_sign_acc": 0.8221649484536082,
+          "num_samples": 2037,
+          "num_active_samples": 782
+        }
+      },
+      "contact_onset": {
+        "window_radius": 10,
+        "contact_mae_step1": 0.0028965980745851994,
+        "contact_mae": 0.005893540568649769,
+        "post_contact_overclose": 0.0005630446248687804,
+        "post_contact_overclose_rate": 0.24947145877378435,
+        "contact_sign_acc": 0.8754669987546699,
+        "num_contact_samples": 903,
+        "num_post_contact_samples": 473
+      },
+      "contact_onset_by_task": {
+        "xtac-umi-g1-parts-sorting": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.002048037014901638,
+          "contact_mae": 0.004114300943911076,
+          "post_contact_overclose": 0.0007782532484270632,
+          "post_contact_overclose_rate": 0.3393939393939394,
+          "contact_sign_acc": 0.848,
+          "num_contact_samples": 315,
+          "num_post_contact_samples": 165
+        },
+        "xtac-umi-g1-pick-one-bread-item-of-each-type": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.004713220056146383,
+          "contact_mae": 0.009259541518986225,
+          "post_contact_overclose": 0.0003591172571759671,
+          "post_contact_overclose_rate": 0.16233766233766234,
+          "contact_sign_acc": 0.8613138686131386,
+          "num_contact_samples": 294,
+          "num_post_contact_samples": 154
+        },
+        "xtac-umi-g1-place-egg-into-tray": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.001989149022847414,
+          "contact_mae": 0.004433866124600172,
+          "post_contact_overclose": 0.0005363913951441646,
+          "post_contact_overclose_rate": 0.24025974025974026,
+          "contact_sign_acc": 0.9139784946236559,
+          "num_contact_samples": 294,
+          "num_post_contact_samples": 154
+        }
+      }
+    },
+    {
+      "name": "res_cnn_gru",
+      "arch": "res_cnn_gru",
+      "checkpoint_path": "/mnt/d/tactile_robotics_data/tactile_runs/ms_res_cnn_gru/best.pt",
+      "overall": {
+        "loss": 0.08190400256808622,
+        "mae_step1": 0.0007708271150477231,
+        "mae_all": 0.00179605174344033,
+        "active_mae": 0.004413745366036892,
+        "active_sign_acc": 0.9130841121495327,
+        "num_samples": 6488,
+        "num_active_samples": 2151
+      },
+      "by_task": {
+        "xtac-umi-g1-parts-sorting": {
+          "loss": 0.028596321120858192,
+          "mae_step1": 0.0004470885614864528,
+          "mae_all": 0.0009974814020097256,
+          "active_mae": 0.002992551075294614,
+          "active_sign_acc": 0.8860759493670886,
+          "num_samples": 2723,
+          "num_active_samples": 636
+        },
+        "xtac-umi-g1-pick-one-bread-item-of-each-type": {
+          "loss": 0.21906518936157227,
+          "mae_step1": 0.0015720694791525602,
+          "mae_all": 0.003717309795320034,
+          "active_mae": 0.007834070362150669,
+          "active_sign_acc": 0.9262295081967213,
+          "num_samples": 1728,
+          "num_active_samples": 733
+        },
+        "xtac-umi-g1-place-egg-into-tray": {
+          "loss": 0.03680940717458725,
+          "mae_step1": 0.0005238920566625893,
+          "mae_all": 0.001233740709722042,
+          "active_mae": 0.002363592851907015,
+          "active_sign_acc": 0.9226804123711341,
+          "num_samples": 2037,
+          "num_active_samples": 782
+        }
+      },
+      "contact_onset": {
+        "window_radius": 10,
+        "contact_mae_step1": 0.0022657273802906275,
+        "contact_mae": 0.004877773579210043,
+        "post_contact_overclose": 0.0008012237958610058,
+        "post_contact_overclose_rate": 0.29809725158562367,
+        "contact_sign_acc": 0.9738480697384807,
+        "num_contact_samples": 903,
+        "num_post_contact_samples": 473
+      },
+      "contact_onset_by_task": {
+        "xtac-umi-g1-parts-sorting": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.0017476078355684876,
+          "contact_mae": 0.003686685347929597,
+          "post_contact_overclose": 0.0007505887188017368,
+          "post_contact_overclose_rate": 0.34545454545454546,
+          "contact_sign_acc": 0.988,
+          "num_contact_samples": 315,
+          "num_post_contact_samples": 165
+        },
+        "xtac-umi-g1-pick-one-bread-item-of-each-type": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.003637230722233653,
+          "contact_mae": 0.007582075893878937,
+          "post_contact_overclose": 0.001168867340311408,
+          "post_contact_overclose_rate": 0.4090909090909091,
+          "contact_sign_acc": 0.9744525547445255,
+          "num_contact_samples": 294,
+          "num_post_contact_samples": 154
+        },
+        "xtac-umi-g1-place-egg-into-tray": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.0014493517810478806,
+          "contact_mae": 0.003449637908488512,
+          "post_contact_overclose": 0.00048783209058456123,
+          "post_contact_overclose_rate": 0.13636363636363635,
+          "contact_sign_acc": 0.9605734767025089,
+          "num_contact_samples": 294,
+          "num_post_contact_samples": 154
+        }
+      }
+    },
+    {
+      "name": "cso_cnn_gru",
+      "arch": "cnn_gru",
+      "checkpoint_path": "outputs/runs/ms_cso_cnn_gru/best.pt",
+      "overall": {
+        "loss": 0.11331269552307628,
+        "mae_step1": 0.001004990073852241,
+        "mae_all": 0.0022090335842221975,
+        "active_mae": 0.005851839203387499,
+        "active_sign_acc": 0.8453271028037384,
+        "num_samples": 6488,
+        "num_active_samples": 2151
+      },
+      "by_task": {
+        "xtac-umi-g1-parts-sorting": {
+          "loss": 0.0336034893989563,
+          "mae_step1": 0.0005092269857414067,
+          "mae_all": 0.00107209209818393,
+          "active_mae": 0.003466203808784485,
+          "active_sign_acc": 0.8560126582278481,
+          "num_samples": 2723,
+          "num_active_samples": 636
+        },
+        "xtac-umi-g1-pick-one-bread-item-of-each-type": {
+          "loss": 0.32128044962882996,
+          "mae_step1": 0.0022704005241394043,
+          "mae_all": 0.005033460911363363,
+          "active_mae": 0.011018890887498856,
+          "active_sign_acc": 0.8032786885245902,
+          "num_samples": 1728,
+          "num_active_samples": 733
+        },
+        "xtac-umi-g1-place-egg-into-tray": {
+          "loss": 0.04344518110156059,
+          "mae_step1": 0.0005942552234046161,
+          "mae_all": 0.00133288255892694,
+          "active_mae": 0.002948790555819869,
+          "active_sign_acc": 0.8762886597938144,
+          "num_samples": 2037,
+          "num_active_samples": 782
+        }
+      },
+      "contact_onset": {
+        "window_radius": 10,
+        "contact_mae_step1": 0.0031296750530600548,
+        "contact_mae": 0.006359987426549196,
+        "post_contact_overclose": 0.0010503147495910525,
+        "post_contact_overclose_rate": 0.4249471458773784,
+        "contact_sign_acc": 0.9638854296388543,
+        "num_contact_samples": 903,
+        "num_post_contact_samples": 473
+      },
+      "contact_onset_by_task": {
+        "xtac-umi-g1-parts-sorting": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.002014005556702614,
+          "contact_mae": 0.00415992084890604,
+          "post_contact_overclose": 0.001196251017972827,
+          "post_contact_overclose_rate": 0.5696969696969697,
+          "contact_sign_acc": 0.992,
+          "num_contact_samples": 315,
+          "num_post_contact_samples": 165
+        },
+        "xtac-umi-g1-pick-one-bread-item-of-each-type": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.005683046765625477,
+          "contact_mae": 0.011190390214323997,
+          "post_contact_overclose": 0.0014289971441030502,
+          "post_contact_overclose_rate": 0.4090909090909091,
+          "contact_sign_acc": 0.9306569343065694,
+          "num_contact_samples": 294,
+          "num_post_contact_samples": 154
+        },
+        "xtac-umi-g1-place-egg-into-tray": {
+          "window_radius": 10,
+          "contact_mae_step1": 0.001771664130501449,
+          "contact_mae": 0.0038868002593517303,
+          "post_contact_overclose": 0.0005152717931196094,
+          "post_contact_overclose_rate": 0.2857142857142857,
+          "contact_sign_acc": 0.9713261648745519,
+          "num_contact_samples": 294,
+          "num_post_contact_samples": 154
+        }
+      }
+    }
+  ]
+}
